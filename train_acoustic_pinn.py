@@ -1,75 +1,125 @@
 import torch
-import sympy as sp
-from physicsnemo.mesh import Mesh
+import numpy as np
+import logging
 from physicsnemo.models.mlp.fully_connected import FullyConnected
-from physicsnemo.sym.eq.pde import PDE
-from physicsnemo.sym.eq.phy_informer import PhysicsInformer
 from physicsnemo.distributed import DistributedManager
-from physicsnemo.utils.logging import PythonLogger
 
-# Assuming these local modules are updated accordingly
 from acoustic_pde import AcousticDiffusionEquation
 from data_loader import load_transient_data
 
+# Use standard Python logging so output is guaranteed to appear
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(message)s")
+log = logging.getLogger("acoustic_pinn")
+
+
 def run_training():
-    # Initialize Distributed Manager and Logger
+    # ── Init ─────────────────────────────────────────────────────────────────
     DistributedManager.initialize()
-    logger = PythonLogger("physicsnemo")
-    
-    # 1. Define PDE
-    # Note: In v2.0, pre-built PDEs are often defined inline or using the PDE base class.
-    # Ensure AcousticDiffusionEquation inherits from physicsnemo.sym.eq.pde.PDE
-    ade = AcousticDiffusionEquation(c=343.0, D=10.0)
-    
-    # 2. Define Neural Network architectures
-    # In v2.0, we use the FullyConnected model directly.
-    # Keys are now typically just strings.
+    dist   = DistributedManager()
+    device = dist.device
+    log.info(f"Device: {device}")
+
+    # ── 1. PDE constants ──────────────────────────────────────────────────────
+    D_val, c_val, m_val = 10.0, 343.0, 0.01
+    log.info("PDE constants set.")
+
+    # ── 2. Network ────────────────────────────────────────────────────────────
     acoustic_net = FullyConnected(
-        input_keys=["x", "y", "z", "t"],
-        output_keys=["w", "q", "m"],
+        in_features=4,
+        out_features=3,
+        num_layers=4,
         layer_size=256,
-        nr_layers=4
-    )
-    
-    # 3. Define Geometry
-    # Load 3D model STL using the new Mesh module
-    stl_path = "Twin_006.stl"
-    room_mesh = Mesh.from_stl(stl_path)
-    
-    # 4. Physics Informer (Replaces Constraints in v2.0)
-    # The PhysicsInformer handles the residual computation
-    pi = PhysicsInformer(
-        equations=ade.equations,
-        models={"acoustic_network": acoustic_net},
-        grad_method="autodiff"
-    )
-    
-    # 5. Data Loading
+    ).to(device)
+    log.info(f"Network ready: {sum(p.numel() for p in acoustic_net.parameters()):,} params")
+
+    # ── 3. Data ───────────────────────────────────────────────────────────────
+    log.info("Loading data...")
     invar_data, outvar_data = load_transient_data(target_band=1000)
-    # Convert data to tensors for the explicit loop
-    # (Simplified for this example)
-    
-    # 6. Explicit Training Loop (Replaces Solver.solve())
+
+    x_data = torch.tensor(invar_data["x"], dtype=torch.float32, device=device)
+    y_data = torch.tensor(invar_data["y"], dtype=torch.float32, device=device)
+    z_data = torch.tensor(invar_data["z"], dtype=torch.float32, device=device)
+    t_data = torch.tensor(invar_data["t"], dtype=torch.float32, device=device)
+    w_data = torch.tensor(outvar_data["w"], dtype=torch.float32, device=device)
+
+    N = x_data.shape[0]
+    log.info(f"Loaded {N} measurement points.")
+
+    if N == 0:
+        log.error("No data loaded! Check paths: 'Preprocessed_Datasets/' and "
+                  "'Datasets/locations_transforms.csv' exist and contain *_track.csv files.")
+        return
+
+    log.info(f"  x range : [{x_data.min():.2f}, {x_data.max():.2f}]")
+    log.info(f"  y range : [{y_data.min():.2f}, {y_data.max():.2f}]")
+    log.info(f"  t range : [{t_data.min():.2f}, {t_data.max():.2f}] s")
+    log.info(f"  w range : [{w_data.min():.4e}, {w_data.max():.4e}]")
+
+    # ── 4. Optimizer & scheduler ──────────────────────────────────────────────
     optimizer = torch.optim.Adam(acoustic_net.parameters(), lr=1e-3)
-    
-    for epoch in range(1000): # Example loop
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=500, gamma=0.5)
+
+    # ── 5. Helper: autograd gradient ─────────────────────────────────────────
+    def grad(output, input_tensor):
+        return torch.autograd.grad(
+            output,
+            input_tensor,
+            grad_outputs=torch.ones_like(output),
+            create_graph=True,
+            retain_graph=True,
+        )[0]
+
+    # ── 6. Training loop ──────────────────────────────────────────────────────
+    N_COLLOC = min(4096, N)   # guard: can't sample more than N
+    EPOCHS   = 2000
+    log.info(f"Starting training: {EPOCHS} epochs, {N_COLLOC} collocation pts/epoch")
+
+    for epoch in range(EPOCHS):
         optimizer.zero_grad()
-        
-        # Compute PDE Loss using PhysicsInformer
-        # Sample points from geometry
-        sample_points = room_mesh.sample_boundary(4096) # Example sampling
-        pde_loss = pi.compute_residuals(sample_points)
-        
-        # Compute Data Loss
-        # pred_w = acoustic_net(invar_data)
-        # data_loss = torch.nn.functional.mse_loss(pred_w, outvar_data)
-        
-        total_loss = pde_loss # + data_loss
+
+        # (a) Data loss
+        x_in    = torch.cat([x_data, y_data, z_data, t_data], dim=-1)
+        out     = acoustic_net(x_in)
+        w_pred  = out[:, 0:1]
+        data_loss = torch.nn.functional.mse_loss(w_pred, w_data)
+
+        # (b) PDE collocation loss
+        idx = torch.randint(0, N, (N_COLLOC,), device=device)
+        xc  = x_data[idx].detach().requires_grad_(True)
+        yc  = y_data[idx].detach().requires_grad_(True)
+        zc  = z_data[idx].detach().requires_grad_(True)
+        tc  = t_data[idx].detach().requires_grad_(True)
+
+        out_c = acoustic_net(torch.cat([xc, yc, zc, tc], dim=-1))
+        w_c   = out_c[:, 0:1]
+        q_c   = out_c[:, 1:2]
+
+        w_dt  = grad(w_c, tc)
+        w_dxx = grad(grad(w_c, xc), xc)
+        w_dyy = grad(grad(w_c, yc), yc)
+        w_dzz = grad(grad(w_c, zc), zc)
+
+        pde_residual = w_dt - D_val*(w_dxx+w_dyy+w_dzz) + c_val*m_val*w_c - q_c
+        pde_loss = (pde_residual ** 2).mean()
+
+        # (c) Backprop
+        total_loss = data_loss + pde_loss
         total_loss.backward()
         optimizer.step()
-        
+        scheduler.step()
+
         if epoch % 100 == 0:
-            logger.info(f"Epoch {epoch}: Loss = {total_loss.item()}")
+            log.info(
+                f"Epoch {epoch:>4d} | "
+                f"total={total_loss.item():.4e} | "
+                f"data={data_loss.item():.4e} | "
+                f"pde={pde_loss.item():.4e}"
+            )
+
+    # ── 7. Save ───────────────────────────────────────────────────────────────
+    torch.save(acoustic_net.state_dict(), "acoustic_net.pth")
+    log.info("Training complete. Model saved → acoustic_net.pth")
+
 
 if __name__ == "__main__":
     run_training()
