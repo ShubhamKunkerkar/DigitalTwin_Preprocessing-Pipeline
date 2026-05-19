@@ -1,5 +1,5 @@
 import sympy as sp
-from modulus.sympy_utils.pde import PDE
+from physicsnemo.sympy_utils.pde import PDE
 
 class AcousticDiffusionEquation(PDE):
     """

@@ -1,11 +1,11 @@
 import torch
-from modulus.sym.geometry.tessellation import Tessellation
-from modulus.sym.models.fully_connected import FullyConnectedArch
-from modulus.sym.domain import Domain
-from modulus.sym.domain.constraint import PointwiseBoundaryConstraint, PointwiseInteriorConstraint, PointwiseConstraint
-from modulus.sym.domain.validator import PointwiseValidator
-from modulus.sym.solver import Solver
-from modulus.sym.key import Key
+from physicsnemo.sym.geometry.tessellation import Tessellation
+from physicsnemo.sym.models.fully_connected import FullyConnectedArch
+from physicsnemo.sym.domain import Domain
+from physicsnemo.sym.domain.constraint import PointwiseBoundaryConstraint, PointwiseInteriorConstraint, PointwiseConstraint
+from physicsnemo.sym.domain.validator import PointwiseValidator
+from physicsnemo.sym.solver import Solver
+from physicsnemo.sym.key import Key
 
 from acoustic_pde import AcousticDiffusionEquation
 from data_loader import load_transient_data
@@ -71,7 +71,7 @@ def run_training():
 
 if __name__ == "__main__":
     import hydra
-    from modulus.sym.hydra import to_absolute_path, instantiate_arch, ModulusConfig
+    from physicsnemo.sym.hydra import to_absolute_path, instantiate_arch, ModulusConfig
     
     @hydra.main(version_base="1.2", config_path="conf", config_name="config")
     def main(cfg: ModulusConfig):
