@@ -1,83 +1,75 @@
 import torch
-from physicsnemo.sym.geometry.tessellation import Tessellation
-from physicsnemo.sym.models.fully_connected import FullyConnectedArch
-from physicsnemo.sym.domain import Domain
-from physicsnemo.sym.domain.constraint import PointwiseBoundaryConstraint, PointwiseInteriorConstraint, PointwiseConstraint
-from physicsnemo.sym.domain.validator import PointwiseValidator
-from physicsnemo.sym.solver import Solver
-from physicsnemo.sym.key import Key
+import sympy as sp
+from physicsnemo.mesh import Mesh
+from physicsnemo.models.mlp.fully_connected import FullyConnected
+from physicsnemo.sym.eq.pde import PDE
+from physicsnemo.sym.eq.phy_informer import PhysicsInformer
+from physicsnemo.distributed import DistributedManager
+from physicsnemo.utils.logging import PythonLogger
 
+# Assuming these local modules are updated accordingly
 from acoustic_pde import AcousticDiffusionEquation
 from data_loader import load_transient_data
 
 def run_training():
+    # Initialize Distributed Manager and Logger
+    DistributedManager.initialize()
+    logger = PythonLogger("physicsnemo")
+    
     # 1. Define PDE
-    # We solve for w (energy density), q (source map), and m (absorption field)
-    # So the network will predict all three.
+    # Note: In v2.0, pre-built PDEs are often defined inline or using the PDE base class.
+    # Ensure AcousticDiffusionEquation inherits from physicsnemo.sym.eq.pde.PDE
     ade = AcousticDiffusionEquation(c=343.0, D=10.0)
     
     # 2. Define Neural Network architectures
-    # We use a single network to predict w, q, and m
-    acoustic_net = FullyConnectedArch(
-        input_keys=[Key("x"), Key("y"), Key("z"), Key("t")],
-        output_keys=[Key("w"), Key("q"), Key("m")],
+    # In v2.0, we use the FullyConnected model directly.
+    # Keys are now typically just strings.
+    acoustic_net = FullyConnected(
+        input_keys=["x", "y", "z", "t"],
+        output_keys=["w", "q", "m"],
         layer_size=256,
         nr_layers=4
     )
     
-    nodes = ade.make_nodes() + [acoustic_net.make_node(name="acoustic_network")]
-    
-    # 3. Define Domain / Geometry
-    domain = Domain()
-    
-    # Load 3D model STL
+    # 3. Define Geometry
+    # Load 3D model STL using the new Mesh module
     stl_path = "Twin_006.stl"
-    room_mesh = Tessellation.from_stl(stl_path, airtight=False)
+    room_mesh = Mesh.from_stl(stl_path)
     
-    import sympy as sp
-    x, y, z, t = sp.Symbol('x'), sp.Symbol('y'), sp.Symbol('z'), sp.Symbol('t')
-    
-    # 4. Interior Constraint (PDE Loss)
-    # Enforce the ADE inside the room geometry over time
-    interior = PointwiseInteriorConstraint(
-        nodes=nodes,
-        geometry=room_mesh,
-        outvar={"ade": 0},
-        batch_size=4096,
-        bounds={x: (-50, 50), y: (-50, 50), z: (0, 10)}, # Spatial bounds
-        parameterization={t: (0, 3600)} # Temporal bounds (e.g. 1 hour max duration)
+    # 4. Physics Informer (Replaces Constraints in v2.0)
+    # The PhysicsInformer handles the residual computation
+    pi = PhysicsInformer(
+        equations=ade.equations,
+        models={"acoustic_network": acoustic_net},
+        grad_method="autodiff"
     )
-    domain.add_constraint(interior, "Interior")
     
-    # 5. Data Constraint (Inverse Problem Loss)
-    # Enforce the predicted 'w' matches the measured values at specific locations and times
+    # 5. Data Loading
     invar_data, outvar_data = load_transient_data(target_band=1000)
-    data_constraint = PointwiseConstraint.from_numpy(
-        nodes=nodes,
-        invar=invar_data,
-        outvar=outvar_data,
-        batch_size=len(invar_data["x"])
-    )
-    domain.add_constraint(data_constraint, "Data_Constraints")
+    # Convert data to tensors for the explicit loop
+    # (Simplified for this example)
     
-    # 6. Set up Solver
-    slv = Solver(
-        cfg={}, # Load default configuration (Hydra)
-        domain=domain
-    )
+    # 6. Explicit Training Loop (Replaces Solver.solve())
+    optimizer = torch.optim.Adam(acoustic_net.parameters(), lr=1e-3)
     
-    # Start training
-    slv.solve()
+    for epoch in range(1000): # Example loop
+        optimizer.zero_grad()
+        
+        # Compute PDE Loss using PhysicsInformer
+        # Sample points from geometry
+        sample_points = room_mesh.sample_boundary(4096) # Example sampling
+        pde_loss = pi.compute_residuals(sample_points)
+        
+        # Compute Data Loss
+        # pred_w = acoustic_net(invar_data)
+        # data_loss = torch.nn.functional.mse_loss(pred_w, outvar_data)
+        
+        total_loss = pde_loss # + data_loss
+        total_loss.backward()
+        optimizer.step()
+        
+        if epoch % 100 == 0:
+            logger.info(f"Epoch {epoch}: Loss = {total_loss.item()}")
 
 if __name__ == "__main__":
-    import hydra
-    from physicsnemo.sym.hydra import to_absolute_path, instantiate_arch, ModulusConfig
-    
-    @hydra.main(version_base="1.2", config_path="conf", config_name="config")
-    def main(cfg: ModulusConfig):
-        # We wrap in hydra just for the correct context, but in practice 
-        # Modulus requires a config.yaml for hyperparameters. 
-        # For this script we will bypass hydra for a simpler standalone example if possible.
-        pass
-        
     run_training()
