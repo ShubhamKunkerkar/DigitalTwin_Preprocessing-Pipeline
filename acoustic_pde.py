@@ -1,45 +1,43 @@
 import sympy as sp
 from physicsnemo.sym.eq.pde import PDE
 
-
-class AcousticDiffusionEquation(PDE):
+class AcousticDiffusionEquation2D(PDE):
     """
-    Transient Acoustic Diffusion Equation for PINN-based time-varying noise modeling.
-
-    Equation: w_t - D * (w_xx + w_yy + w_zz) + c * m * w - q = 0
-
-    where:
-        w : Acoustic energy density         (network output)
-        q : Acoustic source term            (network output, inverse modeling)
-        D : Diffusion coefficient           (scalar parameter)
-        c : Speed of sound                  (scalar parameter, default 343 m/s)
-        m : Air absorption coefficient      (scalar parameter, default 0.01)
-        t : Time
+    2D Transient Acoustic Diffusion Equation for time-varying noise modeling.
+    Works for a specific Z-plane cross-section.
+    
+    PDE: w_t - D * (w_xx + w_yy) + c * m * w - q = 0
+    Wall Boundary: D * (w_x*n_x + w_y*n_y) + (c * alpha / 4) * w = 0
     """
-
-    def __init__(self, c=343.0, D=10.0, m=0.01):
-        # Skip super().__init__() — the base class calls Variables() which is
-        # undefined in this physicsnemo build. self.equations = {} is all it does.
+    def __init__(self, c=343.0, D=10.0, m=0.01, alpha=0.15):
+        super().__init__()
         self.equations = {}
 
-        # ── Coordinates & time ──────────────────────────────────────────────
+        # ── Coordinates, time, and normals ─────────────────────────────
         x = sp.Symbol("x")
         y = sp.Symbol("y")
-        z = sp.Symbol("z")
         t = sp.Symbol("t")
+        n_x = sp.Symbol("n_x")
+        n_y = sp.Symbol("n_y")
 
-        # ── Network output functions ─────────────────────────────────────────
-        w = sp.Function("w")(x, y, z, t)   # acoustic energy density
-        q = sp.Function("q")(x, y, z, t)   # source distribution
+        # ── Network output functions ───────────────────────────────────
+        w = sp.Function("w")(x, y, t)   # acoustic energy density
+        q = sp.Function("q")(x, y, t)   # source distribution
 
-        # ── Partial derivatives of w ─────────────────────────────────────────
+        # ── Derivatives ────────────────────────────────────────────────
         w_t  = w.diff(t)
+        w_x  = w.diff(x)
+        w_y  = w.diff(y)
         w_xx = w.diff(x, 2)
         w_yy = w.diff(y, 2)
-        w_zz = w.diff(z, 2)
 
-        # ── Transient Acoustic Diffusion residual ────────────────────────────
-        # w_t - D*(w_xx + w_yy + w_zz) + c*m*w - q = 0
-        ade = w_t - D * (w_xx + w_yy + w_zz) + c * m * w - q
+        # ── Equations ──────────────────────────────────────────────────
+        # 1. Interior PDE
+        ade_2d = w_t - D * (w_xx + w_yy) + c * m * w - q
+        
+        # 2. Wall Boundary Condition (Robin Condition for Absorption)
+        # alpha is the absorption coefficient of the wall
+        wall_absorption = D * (w_x * n_x + w_y * n_y) + (c * alpha / 4.0) * w
 
-        self.equations["ade"] = ade
+        self.equations["ade_2d"] = ade_2d
+        self.equations["wall_absorption"] = wall_absorption
