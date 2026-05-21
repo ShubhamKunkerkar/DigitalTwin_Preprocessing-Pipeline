@@ -4,72 +4,91 @@ import os
 import glob
 import trimesh
 
-def load_transient_data(preprocessed_dir="Preprocessed_Datasets", transforms_file="Datasets/locations_transforms.csv", target_band=1000, target_z=2.6):
-    """ Loads SPL data, converts it to linear energy, normalizes, and returns the stats. """
-    locs = pd.read_csv(transforms_file).set_index("name")
-    data_points = {"x": [], "y": [], "t": [], "w": []}
+def load_transient_data(preprocessed_dir="Preprocessed_Datasets", target_z=2.6):
+    """ Loads 6D SPL data: Source (X,Y), Receiver (X,Y,T), and Frequency (Hz) and returns shared norm stats. """
+    data_points = {"src_x": [], "src_y": [], "recv_x": [], "recv_y": [], "t": [], "freq": [], "w": []}
     
     csv_files = glob.glob(os.path.join(preprocessed_dir, "*_track.csv"))
     
+    # ---------------------------------------------------------
+    # IMPORTANT: Update these to where the sound source actually 
+    # was located when you recorded this specific dataset.
+    # ---------------------------------------------------------
+    KNOWN_SOURCE_X = 20.0 
+    KNOWN_SOURCE_Y = 0.0
+    
     for filepath in csv_files:
-        filename = os.path.basename(filepath)
-        loc_name = filename.replace("_track.csv", "")
-        loc_name_lookup = "Elevator" if loc_name == "3RD FLOOR LIFT" and "Elevator" in locs.index else loc_name
-            
-        if loc_name_lookup not in locs.index:
-            continue
-            
         df = pd.read_csv(filepath)
-        df_band = df[df["band"] == target_band]
         
-        for _, row in df_band.iterrows():
-            data_points["x"].append(row["X"])
-            data_points["y"].append(row["Y"])
+        # We no longer filter by target_band. We load ALL bands so the network learns frequency!
+        for _, row in df.iterrows():
+            # Source Location (Fixed for historical data)
+            data_points["src_x"].append(KNOWN_SOURCE_X)
+            data_points["src_y"].append(KNOWN_SOURCE_Y)
+            
+            # Receiver/Sensor Location
+            data_points["recv_x"].append(row["X"])
+            data_points["recv_y"].append(row["Y"])
+            
+            # Time & Frequency
             data_points["t"].append(row["segment"] * 60.0)
+            data_points["freq"].append(row["band"])
             
             # Convert dB back to linear energy density BEFORE normalizing
             energy_density = 10 ** (row["spl"] / 10.0) / 1e6
             data_points["w"].append(energy_density)
 
     # Convert to numpy
-    x = np.array(data_points["x"], dtype=np.float32)
-    y = np.array(data_points["y"], dtype=np.float32)
-    t = np.array(data_points["t"], dtype=np.float32)
-    w = np.array(data_points["w"], dtype=np.float32)
+    arrays = {k: np.array(v, dtype=np.float32) for k, v in data_points.items()}
 
     # -------------------------------
-    # Normalize inputs
+    # 1. Shared Spatial Normalization
+    # Source and Receiver MUST share the same spatial scaling means and stds!
     # -------------------------------
-    x_mean, x_std = x.mean(), x.std()
-    y_mean, y_std = y.mean(), y.std()
-    t_mean, t_std = t.mean(), t.std()
+    all_x = np.concatenate([arrays["src_x"], arrays["recv_x"]])
+    all_y = np.concatenate([arrays["src_y"], arrays["recv_y"]])
+    
+    shared_x_mean, shared_x_std = all_x.mean(), all_x.std()
+    shared_y_mean, shared_y_std = all_y.mean(), all_y.std()
 
-    x = (x - x_mean) / (x_std + 1e-8)
-    y = (y - y_mean) / (y_std + 1e-8)
-    t = (t - t_mean) / (t_std + 1e-8)
+    # Normalize X
+    src_x_norm = (arrays["src_x"] - shared_x_mean) / (shared_x_std + 1e-8)
+    recv_x_norm = (arrays["recv_x"] - shared_x_mean) / (shared_x_std + 1e-8)
+    
+    # Normalize Y
+    src_y_norm = (arrays["src_y"] - shared_y_mean) / (shared_y_std + 1e-8)
+    recv_y_norm = (arrays["recv_y"] - shared_y_mean) / (shared_y_std + 1e-8)
 
     # -------------------------------
-    # Normalize output
+    # 2. Time, Frequency & Energy Normalization
     # -------------------------------
-    w_mean, w_std = w.mean(), w.std()
-    w = (w - w_mean) / (w_std + 1e-8)
+    t_mean, t_std = arrays["t"].mean(), arrays["t"].std()
+    t_norm = (arrays["t"] - t_mean) / (t_std + 1e-8)
+
+    f_mean, f_std = arrays["freq"].mean(), arrays["freq"].std()
+    f_norm = (arrays["freq"] - f_mean) / (f_std + 1e-8)
+
+    w_mean, w_std = arrays["w"].mean(), arrays["w"].std()
+    w_norm = (arrays["w"] - w_mean) / (w_std + 1e-8)
 
     return {
-        "x": x.reshape(-1, 1),
-        "y": y.reshape(-1, 1),
-        "t": t.reshape(-1, 1),
-        "w": w.reshape(-1, 1),
+        "src_x": src_x_norm.reshape(-1, 1),
+        "src_y": src_y_norm.reshape(-1, 1),
+        "recv_x": recv_x_norm.reshape(-1, 1),
+        "recv_y": recv_y_norm.reshape(-1, 1),
+        "t": t_norm.reshape(-1, 1),
+        "freq": f_norm.reshape(-1, 1),
+        "w": w_norm.reshape(-1, 1),
 
-        # Save normalization stats for the physics math
+        # EXACT KEYS expected by your 6D train_acoustic_pinn.py and app.py
         "norm_stats": {
-            "x_mean": x_mean,
-            "x_std": x_std,
-            "y_mean": y_mean,
-            "y_std": y_std,
-            "t_mean": t_mean,
-            "t_std": t_std,
-            "w_mean": w_mean,
-            "w_std": w_std
+            "src_x_mean": shared_x_mean, "src_x_std": shared_x_std,
+            "src_y_mean": shared_y_mean, "src_y_std": shared_y_std,
+            "recv_x_mean": shared_x_mean, "recv_x_std": shared_x_std,
+            "recv_y_mean": shared_y_mean, "recv_y_std": shared_y_std,
+            "t_mean": t_mean, "t_std": t_std,
+            "f_mean": f_mean, "f_std": f_std,
+            "w_mean": w_mean, "w_std": w_std
         }
     }
 

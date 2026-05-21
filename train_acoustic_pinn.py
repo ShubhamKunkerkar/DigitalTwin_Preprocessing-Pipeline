@@ -19,7 +19,7 @@ log = logging.getLogger("acoustic_pinn")
 
 
 # ============================================================
-# Gradient helper
+# Gradient Helper
 # ============================================================
 
 def grad(output, input_tensor):
@@ -44,7 +44,7 @@ def run_training():
     device = DistributedManager().device
 
     # ========================================================
-    # Physics constants (Real-world units)
+    # Physics Constants
     # ========================================================
 
     D_val = 10.0
@@ -53,29 +53,62 @@ def run_training():
     alpha_val = 0.15
 
     # ========================================================
-    # Load sensor data
+    # Load Data
     # ========================================================
 
-    log.info("Loading sensor data...")
+    log.info("Loading transient acoustic data...")
 
-    sensor_data = load_transient_data(
-        target_band=1000
-    )
+    # target_band removed so we load ALL frequencies
+    sensor_data = load_transient_data()
 
-    x_data = torch.tensor(
-        sensor_data["x"],
+    # ========================================================
+    # REQUIRED DATA FORMAT (Now 6D)
+    # ========================================================
+    #
+    # Your loader MUST now return:
+    #
+    # src_x
+    # src_y
+    # recv_x
+    # recv_y
+    # t
+    # freq
+    # w
+    #
+    # ========================================================
+
+    src_x_data = torch.tensor(
+        sensor_data["src_x"],
         device=device,
         dtype=torch.float32
     )
 
-    y_data = torch.tensor(
-        sensor_data["y"],
+    src_y_data = torch.tensor(
+        sensor_data["src_y"],
+        device=device,
+        dtype=torch.float32
+    )
+
+    recv_x_data = torch.tensor(
+        sensor_data["recv_x"],
+        device=device,
+        dtype=torch.float32
+    )
+
+    recv_y_data = torch.tensor(
+        sensor_data["recv_y"],
         device=device,
         dtype=torch.float32
     )
 
     t_data = torch.tensor(
         sensor_data["t"],
+        device=device,
+        dtype=torch.float32
+    )
+    
+    f_data = torch.tensor(
+        sensor_data["freq"],
         device=device,
         dtype=torch.float32
     )
@@ -87,41 +120,65 @@ def run_training():
     )
 
     norm_stats = sensor_data["norm_stats"]
+
+    # ========================================================
+    # NORMALIZATION STATS
+    # ========================================================
+
+    src_x_mean = norm_stats["src_x_mean"]
+    src_x_std = norm_stats["src_x_std"]
+
+    src_y_mean = norm_stats["src_y_mean"]
+    src_y_std = norm_stats["src_y_std"]
+
+    recv_x_mean = norm_stats["recv_x_mean"]
+    recv_x_std = norm_stats["recv_x_std"]
+
+    recv_y_mean = norm_stats["recv_y_mean"]
+    recv_y_std = norm_stats["recv_y_std"]
+
+    t_mean = norm_stats["t_mean"]
+    t_std = norm_stats["t_std"]
     
-    # Extract stats for scaling physics formulas
-    x_mean, x_std = norm_stats["x_mean"], norm_stats["x_std"]
-    y_mean, y_std = norm_stats["y_mean"], norm_stats["y_std"]
-    t_mean, t_std = norm_stats["t_mean"], norm_stats["t_std"]
-    w_mean, w_std = norm_stats["w_mean"], norm_stats["w_std"]
+    f_mean = norm_stats["f_mean"]
+    f_std = norm_stats["f_std"]
 
-    N_data = x_data.shape[0]
+    w_mean = norm_stats["w_mean"]
+    w_std = norm_stats["w_std"]
 
     # ========================================================
-    # Spatial bounds for true collocation sampling (Normalized)
+    # Spatial Bounds
     # ========================================================
 
-    x_min = x_data.min().item()
-    x_max = x_data.max().item()
+    x_min = recv_x_data.min().item()
+    x_max = recv_x_data.max().item()
 
-    y_min = y_data.min().item()
-    y_max = y_data.max().item()
+    y_min = recv_y_data.min().item()
+    y_max = recv_y_data.max().item()
 
     t_min = t_data.min().item()
     t_max = t_data.max().item()
+    
+    f_min = f_data.min().item()
+    f_max = f_data.max().item()
 
     # ========================================================
-    # Load STL boundaries
+    # STL Boundary
     # ========================================================
 
-    log.info("Loading boundary geometry...")
+    log.info("Loading STL boundaries...")
 
     bnd_pts, bnd_normals = load_boundary_from_stl(
         z_height=2.6
     )
 
-    # CRITICAL FIX 1: Normalize boundary points using sensor data stats
-    bx_norm = (bnd_pts[:, 0:1] - x_mean) / (x_std + 1e-8)
-    by_norm = (bnd_pts[:, 1:2] - y_mean) / (y_std + 1e-8)
+    bx_norm = (
+        bnd_pts[:, 0:1] - recv_x_mean
+    ) / (recv_x_std + 1e-8)
+
+    by_norm = (
+        bnd_pts[:, 1:2] - recv_y_mean
+    ) / (recv_y_std + 1e-8)
 
     bx_data = torch.tensor(
         bx_norm,
@@ -150,29 +207,18 @@ def run_training():
     N_bnd = bx_data.shape[0]
 
     # ========================================================
-    # NETWORK
-    # ========================================================
-    #
-    # IMPORTANT FIX:
-    # REMOVE q OUTPUT
-    #
-    # The previous network could "cheat"
-    # by learning q = PDE residual.
-    #
-    # Now:
-    # network ONLY predicts acoustic field w.
-    #
+    # NETWORK (Now 6 Inputs)
     # ========================================================
 
     acoustic_net = FullyConnected(
-        in_features=3,
+        in_features=6,
         out_features=1,
         num_layers=6,
         layer_size=256
     ).to(device)
 
     # ========================================================
-    # Optimizer
+    # OPTIMIZER
     # ========================================================
 
     optimizer = torch.optim.Adam(
@@ -186,7 +232,7 @@ def run_training():
     )
 
     # ========================================================
-    # Training config
+    # TRAINING CONFIG
     # ========================================================
 
     EPOCHS = 5000
@@ -195,18 +241,14 @@ def run_training():
 
     N_BND_SAMPLES = min(1000, N_bnd)
 
-    # ========================================================
-    # Loss weights
-    # ========================================================
-
     DATA_WEIGHT = 1.0
     PDE_WEIGHT = 10.0
     BND_WEIGHT = 5.0
 
-    log.info("Starting Training...")
+    log.info("Starting training...")
 
     # ========================================================
-    # TRAINING LOOP
+    # TRAIN LOOP
     # ========================================================
 
     for epoch in range(EPOCHS):
@@ -214,14 +256,22 @@ def run_training():
         optimizer.zero_grad()
 
         # ====================================================
-        # A. SUPERVISED SENSOR LOSS
+        # SUPERVISED DATA LOSS
         # ====================================================
 
         pred_w = acoustic_net(
-            torch.cat(
-                [x_data, y_data, t_data],
-                dim=-1
-            )
+
+            torch.cat([
+
+                src_x_data,
+                src_y_data,
+                recv_x_data,
+                recv_y_data,
+                t_data,
+                f_data
+
+            ], dim=-1)
+
         )
 
         data_loss = torch.nn.functional.mse_loss(
@@ -230,75 +280,96 @@ def run_training():
         )
 
         # ====================================================
-        # B. TRUE INTERIOR COLLOCATION
-        # ====================================================
-        #
-        # IMPORTANT FIX:
-        # Randomly sample WHOLE domain,
-        # not only sensor positions.
-        #
+        # INTERIOR COLLOCATION
         # ====================================================
 
-        xc = (
-            torch.rand(
-                (N_COLLOC, 1),
-                device=device
-            ) * (x_max - x_min)
+        src_xc = (
+            torch.rand((N_COLLOC, 1), device=device)
+            * (x_max - x_min)
+            + x_min
+        )
+
+        src_yc = (
+            torch.rand((N_COLLOC, 1), device=device)
+            * (y_max - y_min)
+            + y_min
+        )
+
+        recv_xc = (
+            torch.rand((N_COLLOC, 1), device=device)
+            * (x_max - x_min)
             + x_min
         ).requires_grad_(True)
 
-        yc = (
-            torch.rand(
-                (N_COLLOC, 1),
-                device=device
-            ) * (y_max - y_min)
+        recv_yc = (
+            torch.rand((N_COLLOC, 1), device=device)
+            * (y_max - y_min)
             + y_min
         ).requires_grad_(True)
 
         tc = (
-            torch.rand(
-                (N_COLLOC, 1),
-                device=device
-            ) * (t_max - t_min)
+            torch.rand((N_COLLOC, 1), device=device)
+            * (t_max - t_min)
             + t_min
         ).requires_grad_(True)
-
-        w_c_norm = acoustic_net(
-            torch.cat([xc, yc, tc], dim=-1)
+        
+        fc = (
+            torch.rand((N_COLLOC, 1), device=device)
+            * (f_max - f_min)
+            + f_min
         )
 
-        # CRITICAL FIX 2: Un-normalize W to real-world energy
-        w_real = w_c_norm * w_std + w_mean
+        w_norm = acoustic_net(
+
+            torch.cat([
+
+                src_xc,
+                src_yc,
+                recv_xc,
+                recv_yc,
+                tc,
+                fc
+
+            ], dim=-1)
+
+        )
 
         # ====================================================
-        # Derivatives (Chain Rule Applied)
+        # Un-normalize
+        # ====================================================
+
+        w_real = w_norm * w_std + w_mean
+
+        # ====================================================
+        # Derivatives (Physics happens at Receiver)
         # ====================================================
 
         w_dt = grad(w_real, tc) / t_std
 
-        w_dx = grad(w_real, xc) / x_std
-        w_dy = grad(w_real, yc) / y_std
+        w_dx = grad(w_real, recv_xc) / recv_x_std
+        w_dy = grad(w_real, recv_yc) / recv_y_std
 
-        w_dxx = grad(w_dx, xc) / x_std
-        w_dyy = grad(w_dy, yc) / y_std
+        w_dxx = grad(w_dx, recv_xc) / recv_x_std
+        w_dyy = grad(w_dy, recv_yc) / recv_y_std
 
         # ====================================================
-        # PDE residual (Real-World Space)
+        # PDE Residual
         # ====================================================
 
         pde_residual = (
+
             w_dt
             - D_val * (w_dxx + w_dyy)
             + c_val * m_val * w_real
+
         )
 
-        # Scale PDE loss down so it doesn't overwhelm the normalized MSE loss
         pde_loss = torch.mean(
             pde_residual ** 2
         ) / (w_std ** 2)
 
         # ====================================================
-        # C. BOUNDARY LOSS
+        # BOUNDARY LOSS
         # ====================================================
 
         b_idx = torch.randint(
@@ -315,43 +386,67 @@ def run_training():
         nb_x = nx_data[b_idx]
         nb_y = ny_data[b_idx]
 
-        # Random temporal sampling
-
         tb = (
-            torch.rand(
-                (N_BND_SAMPLES, 1),
-                device=device
-            ) * (t_max - t_min)
+            torch.rand((N_BND_SAMPLES, 1), device=device)
+            * (t_max - t_min)
             + t_min
         ).requires_grad_(True)
+        
+        fb = (
+            torch.rand((N_BND_SAMPLES, 1), device=device)
+            * (f_max - f_min)
+            + f_min
+        )
+
+        # Random source positions
+
+        src_xb = (
+            torch.rand((N_BND_SAMPLES, 1), device=device)
+            * (x_max - x_min)
+            + x_min
+        )
+
+        src_yb = (
+            torch.rand((N_BND_SAMPLES, 1), device=device)
+            * (y_max - y_min)
+            + y_min
+        )
 
         w_b_norm = acoustic_net(
-            torch.cat([xb, yb, tb], dim=-1)
+
+            torch.cat([
+
+                src_xb,
+                src_yb,
+                xb,
+                yb,
+                tb,
+                fb
+
+            ], dim=-1)
+
         )
-        
-        # CRITICAL FIX 3: Un-normalize Boundary W
+
         w_b_real = w_b_norm * w_std + w_mean
 
-        # ====================================================
-        # Boundary derivatives (Chain Rule Applied)
-        # ====================================================
-
-        w_bx = grad(w_b_real, xb) / x_std
-        w_by = grad(w_b_real, yb) / y_std
+        w_bx = grad(w_b_real, xb) / recv_x_std
+        w_by = grad(w_b_real, yb) / recv_y_std
 
         # ====================================================
-        # Robin BC (Real-World Space)
+        # Robin Boundary Condition
         # ====================================================
 
         bnd_residual = (
+
             D_val * (
                 w_bx * nb_x
                 + w_by * nb_y
             )
+
             + (c_val * alpha_val / 4.0) * w_b_real
+
         )
 
-        # Scale BND loss down to match magnitude
         bnd_loss = torch.mean(
             bnd_residual ** 2
         ) / (w_std ** 2)
@@ -361,13 +456,15 @@ def run_training():
         # ====================================================
 
         total_loss = (
+
             DATA_WEIGHT * data_loss
             + PDE_WEIGHT * pde_loss
             + BND_WEIGHT * bnd_loss
+
         )
 
         # ====================================================
-        # Backprop
+        # BACKPROP
         # ====================================================
 
         total_loss.backward()
@@ -380,7 +477,7 @@ def run_training():
         optimizer.step()
 
         # ====================================================
-        # LR scheduler
+        # LR SCHEDULER
         # ====================================================
 
         if epoch % 100 == 0:
@@ -388,30 +485,35 @@ def run_training():
             scheduler.step()
 
             log.info(
+
                 f"Epoch {epoch:>5d} | "
                 f"Total: {total_loss.item():.4e} | "
                 f"Data: {data_loss.item():.4e} | "
                 f"PDE: {pde_loss.item():.4e} | "
-                f"Bnd: {bnd_loss.item():.4e}"
+                f"BND: {bnd_loss.item():.4e}"
+
             )
 
     # ========================================================
-    # Save model
+    # SAVE MODEL
     # ========================================================
 
     torch.save(
+
         {
             "model_state_dict": acoustic_net.state_dict(),
             "norm_stats": norm_stats
         },
-        "acoustic_net_2d.pth"
+
+        "acoustic_net_6d.pth"
+
     )
 
-    log.info("Saved -> acoustic_net_2d.pth")
+    log.info("Saved -> acoustic_net_6d.pth")
 
 
 # ============================================================
-# Main
+# MAIN
 # ============================================================
 
 if __name__ == "__main__":
