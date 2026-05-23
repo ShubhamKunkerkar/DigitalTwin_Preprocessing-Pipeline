@@ -1,139 +1,134 @@
-import logging
+import warnings
+# Suppress all PyTorch and Warp Deprecation/User warnings
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+warnings.filterwarnings("ignore", category=UserWarning)
 
+import os
 import torch
 from physicsnemo.models.mlp.fully_connected import FullyConnected
-from physicsnemo.distributed import DistributedManager
+import trimesh
+import numpy as np
 
-from data_loader import load_training_data, load_boundary_from_stl
+# --- Physics Constants ---
+D = 10.0    
+C = 343.0   
+M = 0.01    
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(message)s")
-log = logging.getLogger("train")
+# --- Synthetic Source Spread ---
+SOURCE_AMP = 100.0
+SIGMA = 0.5
 
-# Physics
-D     = 10.0    # Diffusion coefficient (m²/s)
-C     = 343.0   # Speed of sound (m/s)
-M     = 0.01    # Absorption coefficient
-ALPHA = 0.15    # Wall absorption factor
-
-# Training
-EPOCHS     = 5000
-N_COLLOC   = 4096
-N_BND      = 1000
-W_DATA     = 1.0
-W_PDE      = 10.0
-W_BND      = 5.0
-CHECKPOINT = "acoustic_net.pth"
-
-
-def grad(y, x):
-    return torch.autograd.grad(
-        y, x, grad_outputs=torch.ones_like(y), create_graph=True, retain_graph=True
-    )[0]
-
+def generate_sdf_pool(stl_path="Twin_006.stl", target_pool=50000):
+    """
+    Loads the 3D mesh, generates points exclusively INSIDE the room, 
+    and calculates the exact distance to the nearest wall (SDF) in batches to save RAM.
+    """
+    if not os.path.exists(stl_path):
+        raise FileNotFoundError(f"Cannot find STL file at: {stl_path}")
+    
+    print("Loading 3D Mesh for SDF processing...")
+    mesh = trimesh.load(stl_path, force='mesh')
+    
+    bounds_min, bounds_max = mesh.bounds
+    print(f"Room Bounding Box: {bounds_min} to {bounds_max}")
+    
+    # 1. Generate points in smaller batches to prevent OOM (Out of Memory) kills
+    print("Filtering exterior points in batches...")
+    valid_points = []
+    batch_size = 5000  # Smaller generation chunks
+    
+    while len(valid_points) < target_pool:
+        raw_points = np.random.uniform(bounds_min, bounds_max, (batch_size, 3))
+        inside_mask = mesh.contains(raw_points)
+        valid_points.extend(raw_points[inside_mask])
+        print(f"  -> Found {len(valid_points)} valid interior points so far...")
+        
+    interior_points = np.array(valid_points)[:target_pool]
+    
+    # 2. Calculate SDF (Distance to nearest wall) in chunks
+    print("Calculating exact SDF distances to walls in batches...")
+    distances = []
+    chunk_size = 1000 # Process 10k points at a time
+    
+    for i in range(0, len(interior_points), chunk_size):
+        chunk = interior_points[i:i+chunk_size]
+        _, dists, _ = trimesh.proximity.closest_point(mesh, chunk)
+        distances.extend(dists)
+        print(f"  -> Processed SDF for {min(i+chunk_size, target_pool)} / {target_pool} points...")
+    
+    return interior_points, np.array(distances), bounds_min, bounds_max
 
 def main():
-    DistributedManager.initialize()
-    device = DistributedManager().device
-
-    log.info("Loading training data...")
-    data = load_training_data()
-    s = data["stats"]
-
-    def tensor(key, req_grad=False):
-        return torch.tensor(data[key], dtype=torch.float32, device=device).requires_grad_(req_grad)
-
-    recv_x = tensor("recv_x")
-    recv_y = tensor("recv_y")
-    t_d    = tensor("t")
-    f_d    = tensor("freq")
-    w_d    = tensor("w")
-
-    def bounds(key):
-        v = torch.tensor(data[key], device=device)
-        return v.min().item(), v.max().item()
-
-    x_lo, x_hi = bounds("recv_x")
-    y_lo, y_hi = bounds("recv_y")
-    t_lo, t_hi = bounds("t")
-    f_lo, f_hi = bounds("freq")
-
-    log.info("Loading STL boundary...")
-    bnd_pts, bnd_normals = load_boundary_from_stl()
-    bx = torch.tensor((bnd_pts[:, 0:1] - s["x_mean"]) / (s["x_std"] + 1e-8), device=device)
-    by = torch.tensor((bnd_pts[:, 1:2] - s["y_mean"]) / (s["y_std"] + 1e-8), device=device)
-    nx = torch.tensor(bnd_normals[:, 0:1], device=device)
-    ny = torch.tensor(bnd_normals[:, 1:2], device=device)
-    N_bnd_pts = bx.shape[0]
-
-    net = FullyConnected(in_features=4, out_features=1, num_layers=6, layer_size=256).to(device)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Starting 3D Parametric SDF PINN on {device}...\n" + "-"*40)
+    
+    # 1. Generate the Static Data Pool
+    pts, sdf, b_min, b_max = generate_sdf_pool()
+    
+    pts_tensor = torch.tensor(pts, dtype=torch.float32, device=device)
+    sdf_tensor = torch.tensor(sdf, dtype=torch.float32, device=device).unsqueeze(1)
+    
+    # 6 Inputs: (X, Y, Z, SourceX, SourceY, SourceZ)
+    net = FullyConnected(in_features=6, out_features=1, num_layers=6, layer_size=256).to(device)
     optimizer = torch.optim.Adam(net.parameters(), lr=1e-4)
-    scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=0.995)
 
-    def sample(n, lo, hi, req_grad=False):
-        return (torch.rand(n, 1, device=device) * (hi - lo) + lo).requires_grad_(req_grad)
-
-    def forward(*cols):
-        return net(torch.cat(cols, dim=-1))
-
-    log.info("Training...")
-    for epoch in range(EPOCHS):
+    BATCH_SIZE = 4096
+    
+    print("\nBeginning 3D Training Loop...")
+    for epoch in range(5000):
         optimizer.zero_grad()
 
-        # ── Data loss ────────────────────────────────────────────
-        loss_data = torch.nn.functional.mse_loss(
-            forward(recv_x, recv_y, t_d, f_d), w_d
+        # 2. Sample a random batch of interior coordinates & their SDFs
+        idx = torch.randperm(len(pts_tensor), device=device)[:BATCH_SIZE]
+        coords = pts_tensor[idx].requires_grad_(True)
+        sdf_batch = sdf_tensor[idx]
+
+        rxc, ryc, rzc = coords[:, 0:1], coords[:, 1:2], coords[:, 2:3]
+
+        # 3. Randomize the parametric source location (within bounds)
+        src_idx = torch.randint(0, len(pts_tensor), (BATCH_SIZE,), device=device)
+        sxc = pts_tensor[src_idx, 0:1]
+        syc = pts_tensor[src_idx, 1:2]
+        szc = pts_tensor[src_idx, 2:3]
+
+        # 4. The Exact Ansatz Formulation (w_real = NN * tanh(SDF))
+        # This mathematically forces the energy to 0 at the walls.
+        nn_out = net(torch.cat([rxc, ryc, rzc, sxc, syc, szc], dim=-1))
+        w_real = nn_out * torch.tanh(sdf_batch)
+
+        # 5. Calculate 3D Spatial Gradients
+        w_x = torch.autograd.grad(w_real, rxc, grad_outputs=torch.ones_like(w_real), create_graph=True)[0]
+        w_y = torch.autograd.grad(w_real, ryc, grad_outputs=torch.ones_like(w_real), create_graph=True)[0]
+        w_z = torch.autograd.grad(w_real, rzc, grad_outputs=torch.ones_like(w_real), create_graph=True)[0]
+        
+        w_xx = torch.autograd.grad(w_x, rxc, grad_outputs=torch.ones_like(w_x), create_graph=True)[0]
+        w_yy = torch.autograd.grad(w_y, ryc, grad_outputs=torch.ones_like(w_y), create_graph=True)[0]
+        w_zz = torch.autograd.grad(w_z, rzc, grad_outputs=torch.ones_like(w_z), create_graph=True)[0]
+
+        # 6. The 3D Gaussian Source Term
+        source_term = SOURCE_AMP * torch.exp(
+            -((rxc - sxc)**2 + (ryc - syc)**2 + (rzc - szc)**2) / (2 * SIGMA**2)
         )
 
-        # ── PDE residual: steady-state Laplace ∇²w = 0 ──────────
-        # Physically: ambient energy density is spatially smooth
-        # with no dominant point source. Laplace is the honest
-        # steady-state constraint for a diffuse field.
-        rxc = sample(N_COLLOC, x_lo, x_hi, req_grad=True)
-        ryc = sample(N_COLLOC, y_lo, y_hi, req_grad=True)
-        tc  = sample(N_COLLOC, t_lo, t_hi)
-        fc  = sample(N_COLLOC, f_lo, f_hi)
-
-        w_real = forward(rxc, ryc, tc, fc) * s["w_std"] + s["w_mean"]
-
-        w_x  = grad(w_real, rxc) / s["x_std"]
-        w_y  = grad(w_real, ryc) / s["y_std"]
-        w_xx = grad(w_x,   rxc)  / s["x_std"]
-        w_yy = grad(w_y,   ryc)  / s["y_std"]
-
-        # ∇²w = 0 — smooth spatial field, no spurious sources/sinks
-        pde_res  = w_xx + w_yy
-        loss_pde = torch.mean(pde_res ** 2) / (s["w_std"] ** 2 + 1e-8)
-
-        # ── Robin boundary condition ──────────────────────────────
-        bi  = torch.randint(0, N_bnd_pts, (N_BND,), device=device)
-        xb  = bx[bi].detach().requires_grad_(True)
-        yb  = by[bi].detach().requires_grad_(True)
-        tb  = sample(N_BND, t_lo, t_hi)
-        fb  = sample(N_BND, f_lo, f_hi)
-
-        w_b = forward(xb, yb, tb, fb) * s["w_std"] + s["w_mean"]
-        # D(∇w · n) + (c·α/4)·w = 0
-        bnd_res  = D * (grad(w_b, xb) / s["x_std"] * nx[bi] +
-                        grad(w_b, yb) / s["y_std"] * ny[bi]) + (C * ALPHA / 4) * w_b
-        loss_bnd = torch.mean(bnd_res ** 2) / s["w_std"] ** 2
-
-        # ── Optimise ─────────────────────────────────────────────
-        loss = W_DATA * loss_data + W_PDE * loss_pde + W_BND * loss_bnd
+        # 7. 3D Steady-State Diffusion Equation
+        pde_res = -D * (w_xx + w_yy + w_zz) + (C * M) * w_real - source_term
+        
+        # Notice there is no boundary loss! The Ansatz handles it perfectly.
+        loss = torch.mean(pde_res ** 2)
+        
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
         optimizer.step()
 
         if epoch % 100 == 0:
-            scheduler.step()
-            log.info(
-                f"Epoch {epoch:5d} | total={loss.item():.3e} | "
-                f"data={loss_data.item():.3e} | pde={loss_pde.item():.3e} | "
-                f"bnd={loss_bnd.item():.3e}"
-            )
+            print(f"Epoch {epoch:4d} | PDE Loss: {loss.item():.4e}")
 
-    torch.save({"model_state_dict": net.state_dict(), "stats": s}, CHECKPOINT)
-    log.info(f"Saved → {CHECKPOINT}")
-
+    # Save bounds along with model so the Streamlit sliders know the room limits
+    torch.save({
+        "model_state_dict": net.state_dict(),
+        "bounds_min": b_min.tolist(),
+        "bounds_max": b_max.tolist()
+    }, "acoustic_net_3d.pth")
+    print("\nTraining complete! 3D Model and bounds saved to acoustic_net_3d.pth")
 
 if __name__ == "__main__":
     main()

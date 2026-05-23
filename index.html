@@ -1,0 +1,724 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Acoustic Digital Twin</title>
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  :root {
+    --bg:       #0d1117;
+    --surface:  #161b22;
+    --border:   #30363d;
+    --text:     #e6edf3;
+    --muted:    #8b949e;
+    --accent:   #58a6ff;
+    --danger:   #f85149;
+    --success:  #3fb950;
+    --warn:     #d29922;
+  }
+
+  body {
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    height: 100vh;
+    overflow: hidden;
+    font-size: 13px;
+  }
+
+  /* ── Sidebar ───────────────────────────────────────────────── */
+  #sidebar {
+    width: 280px;
+    min-width: 280px;
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  #sidebar-header {
+    padding: 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+  }
+
+  #sidebar-header h1 {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--accent);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  #sidebar-header .subtitle {
+    color: var(--muted);
+    font-size: 11px;
+    margin-top: 3px;
+  }
+
+  #sidebar-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  #sidebar-body::-webkit-scrollbar { width: 4px; }
+  #sidebar-body::-webkit-scrollbar-track { background: transparent; }
+  #sidebar-body::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+
+  .card {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px;
+  }
+
+  .card-title {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    color: var(--muted);
+    margin-bottom: 10px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .param-row { margin-bottom: 10px; }
+  .param-row:last-child { margin-bottom: 0; }
+
+  .param-label {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 4px;
+  }
+
+  .param-name { color: var(--muted); font-size: 11px; }
+
+  .param-val {
+    font-family: 'Courier New', monospace;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--accent);
+  }
+
+  input[type="range"] {
+    -webkit-appearance: none;
+    width: 100%;
+    height: 3px;
+    background: var(--border);
+    border-radius: 2px;
+    outline: none;
+    cursor: pointer;
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 14px; height: 14px;
+    background: var(--accent);
+    border-radius: 50%;
+    cursor: pointer;
+    transition: transform 0.1s;
+  }
+  input[type="range"]::-webkit-slider-thumb:hover { transform: scale(1.2); }
+  input[type="range"]::-moz-range-thumb {
+    width: 14px; height: 14px;
+    background: var(--accent);
+    border-radius: 50%;
+    border: none;
+    cursor: pointer;
+  }
+
+  select {
+    width: 100%;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 5px 8px;
+    border-radius: 6px;
+    font-size: 12px;
+    cursor: pointer;
+    outline: none;
+  }
+  select:focus { border-color: var(--accent); }
+
+  /* ── Source position indicator ──────────────────────────────── */
+  #src-indicator {
+    display: flex;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .coord-chip {
+    flex: 1;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 4px 6px;
+    text-align: center;
+  }
+  .coord-chip .axis-label { color: var(--muted); font-size: 9px; display: block; }
+  .coord-chip .axis-val   { color: var(--accent); font-size: 11px; font-weight: 700; font-family: monospace; }
+
+  /* ── Source depth badge ─────────────────────────────────────── */
+  #depth-badge {
+    margin-top: 8px;
+    padding: 5px 10px;
+    border-radius: 5px;
+    font-size: 11px;
+    text-align: center;
+    background: rgba(88,166,255,0.1);
+    border: 1px solid rgba(88,166,255,0.3);
+    color: var(--accent);
+  }
+  #depth-badge.warn {
+    background: rgba(210,153,34,0.1);
+    border-color: rgba(210,153,34,0.4);
+    color: var(--warn);
+  }
+
+  /* ── Freq badge ─────────────────────────────────────────────── */
+  .freq-band {
+    display: inline-block;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 600;
+    margin-left: 4px;
+  }
+  .freq-low  { background: rgba(63,185,80,0.2);  color: var(--success); }
+  .freq-mid  { background: rgba(88,166,255,0.2); color: var(--accent);  }
+  .freq-high { background: rgba(248,81,73,0.2);  color: var(--danger);  }
+
+  /* ── Status bar ─────────────────────────────────────────────── */
+  #statusbar {
+    padding: 6px 16px;
+    background: var(--bg);
+    border-top: 1px solid var(--border);
+    font-size: 11px;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  #status-dot {
+    width: 6px; height: 6px;
+    border-radius: 50%;
+    background: var(--muted);
+    flex-shrink: 0;
+    transition: background 0.3s;
+  }
+  #status-dot.loading { background: var(--warn); animation: pulse 1s infinite; }
+  #status-dot.ready   { background: var(--success); }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50%       { opacity: 0.3; }
+  }
+
+  /* ── Main area ──────────────────────────────────────────────── */
+  #main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  #plot {
+    flex: 1;
+    min-height: 0;
+  }
+
+  /* ── Tooltip for source marker ──────────────────────────────── */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 10px;
+    font-size: 10px;
+    font-weight: 600;
+    background: rgba(88,166,255,0.15);
+    color: var(--accent);
+    border: 1px solid rgba(88,166,255,0.3);
+  }
+</style>
+</head>
+<body>
+
+<!-- ── Sidebar ──────────────────────────────────────────────────────────── -->
+<div id="sidebar">
+  <div id="sidebar-header">
+    <h1>
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M11 5L6 9H2v6h4l5 4V5z"/>
+        <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+        <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+      </svg>
+      Acoustic Digital Twin
+    </h1>
+    <div class="subtitle">SDF-PINN Physics Engine &nbsp;•&nbsp; <span class="badge">CUDA</span></div>
+  </div>
+
+  <div id="sidebar-body">
+
+    <!-- Source Position -->
+    <div class="card">
+      <div class="card-title">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+          <circle cx="12" cy="12" r="3"/><path d="M12 1v4M12 19v4M4.22 4.22l2.83 2.83M16.95 16.95l2.83 2.83M1 12h4M19 12h4M4.22 19.78l2.83-2.83M16.95 7.05l2.83-2.83"/>
+        </svg>
+        Virtual Noise Source
+      </div>
+
+      <div class="param-row">
+        <div class="param-label">
+          <span class="param-name">Source X</span>
+          <span class="param-val" id="v-sx">—</span>
+        </div>
+        <input type="range" id="src-x" step="0.5">
+      </div>
+      <div class="param-row">
+        <div class="param-label">
+          <span class="param-name">Source Y</span>
+          <span class="param-val" id="v-sy">—</span>
+        </div>
+        <input type="range" id="src-y" step="0.5">
+      </div>
+      <div class="param-row">
+        <div class="param-label">
+          <span class="param-name">Source Z (height)</span>
+          <span class="param-val" id="v-sz">—</span>
+        </div>
+        <input type="range" id="src-z" step="0.1">
+      </div>
+
+      <div id="src-indicator">
+        <div class="coord-chip"><span class="axis-label">X</span><span class="axis-val" id="chip-x">—</span></div>
+        <div class="coord-chip"><span class="axis-label">Y</span><span class="axis-val" id="chip-y">—</span></div>
+        <div class="coord-chip"><span class="axis-label">Z</span><span class="axis-val" id="chip-z">—</span></div>
+      </div>
+      <div id="depth-badge">Source on current slice</div>
+    </div>
+
+    <!-- Acoustics -->
+    <div class="card">
+      <div class="card-title">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+          <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
+        </svg>
+        Acoustic Parameters
+      </div>
+
+      <div class="param-row">
+        <div class="param-label">
+          <span class="param-name">Frequency <span id="freq-band" class="freq-band freq-mid">mid</span></span>
+          <span class="param-val" id="v-freq">1000 Hz</span>
+        </div>
+        <input type="range" id="freq" min="63" max="8000" step="63" value="1000">
+        <div style="display:flex;justify-content:space-between;margin-top:3px;color:var(--muted);font-size:9px;">
+          <span>63 Hz</span><span>1 kHz</span><span>8 kHz</span>
+        </div>
+      </div>
+
+      <div class="param-row">
+        <div class="param-label">
+          <span class="param-name">Max SPL (display ceiling)</span>
+          <span class="param-val" id="v-dbmax">100 dB</span>
+        </div>
+        <input type="range" id="db-max" min="50" max="140" step="5" value="100">
+      </div>
+
+      <div class="param-row">
+        <div class="param-label">
+          <span class="param-name">Dynamic Range</span>
+          <span class="param-val" id="v-dr">40 dB</span>
+        </div>
+        <input type="range" id="dyn-range" min="10" max="80" step="5" value="40">
+      </div>
+
+      <div class="param-row">
+        <div class="param-label">
+          <span class="param-name">Reference Level (dB_ref)</span>
+          <span class="param-val" id="v-ref">120 dB</span>
+        </div>
+        <input type="range" id="db-ref" min="80" max="160" step="5" value="120">
+      </div>
+    </div>
+
+    <!-- Slice View -->
+    <div class="card">
+      <div class="card-title">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+          <rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/>
+        </svg>
+        Slice View
+      </div>
+
+      <div class="param-row">
+        <div class="param-label"><span class="param-name">Slice Axis</span></div>
+        <select id="axis">
+          <option value="z">Z — Horizontal plan view</option>
+          <option value="y">Y — Frontal section</option>
+          <option value="x">X — Lateral section</option>
+        </select>
+      </div>
+
+      <div class="param-row">
+        <div class="param-label">
+          <span class="param-name">Slice Position</span>
+          <span class="param-val" id="v-pos">—</span>
+        </div>
+        <input type="range" id="slice-pos" step="0.1">
+      </div>
+
+      <div class="param-row">
+        <div class="param-label">
+          <span class="param-name">Grid Resolution</span>
+          <span class="param-val" id="v-res">70</span>
+        </div>
+        <input type="range" id="resolution" min="30" max="120" step="10" value="70">
+      </div>
+    </div>
+
+    <!-- SPL Legend -->
+    <div class="card" id="spl-stats" style="display:none;">
+      <div class="card-title">Field Statistics</div>
+      <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);">
+        <span>Min SPL</span><span class="param-val" id="stat-min">—</span>
+      </div>
+      <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-top:4px;">
+        <span>Max SPL</span><span class="param-val" id="stat-max">—</span>
+      </div>
+      <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-top:4px;">
+        <span>Air absorption</span><span class="param-val" id="stat-air">—</span>
+      </div>
+    </div>
+
+  </div><!-- /sidebar-body -->
+
+  <div id="statusbar">
+    <div id="status-dot"></div>
+    <span id="status-text">Initialising…</span>
+  </div>
+</div><!-- /sidebar -->
+
+<!-- ── Main plot ─────────────────────────────────────────────────────────── -->
+<div id="main">
+  <div id="plot"></div>
+</div>
+
+<script>
+/* ── State ──────────────────────────────────────────────────────────────── */
+let bounds   = null;   // {bounds_min, bounds_max}
+let timer    = null;   // debounce handle
+let rendered = false;  // first render flag
+
+/* ── Helpers ────────────────────────────────────────────────────────────── */
+const $  = id => document.getElementById(id);
+const fv = id => parseFloat($(id).value);
+const iv = id => parseInt($(id).value);
+const sv = id => $(id).value;
+
+function setRange(id, min, max, val, step = 0.1) {
+  const el = $(id);
+  el.min = min; el.max = max; el.step = step;
+  el.value = val;
+}
+
+function freqBand(hz) {
+  if (hz < 500)  return { label: 'low',  cls: 'freq-low'  };
+  if (hz < 2000) return { label: 'mid',  cls: 'freq-mid'  };
+  return               { label: 'high', cls: 'freq-high' };
+}
+
+function setStatus(msg, state = '') {
+  $('status-dot').className   = state;
+  $('status-text').textContent = msg;
+}
+
+/* ── Update all displayed labels ────────────────────────────────────────── */
+function updateLabels() {
+  const sx = fv('src-x'), sy = fv('src-y'), sz = fv('src-z');
+  const hz = fv('freq');
+  const pos = fv('slice-pos');
+
+  $('v-sx').textContent = sx.toFixed(2) + ' m';
+  $('v-sy').textContent = sy.toFixed(2) + ' m';
+  $('v-sz').textContent = sz.toFixed(2) + ' m';
+  $('chip-x').textContent = sx.toFixed(1);
+  $('chip-y').textContent = sy.toFixed(1);
+  $('chip-z').textContent = sz.toFixed(1);
+
+  $('v-freq').textContent  = hz >= 1000 ? (hz/1000).toFixed(hz%1000===0?0:1)+' kHz' : hz+' Hz';
+  $('v-dbmax').textContent = fv('db-max') + ' dB';
+  $('v-dr').textContent    = fv('dyn-range') + ' dB';
+  $('v-ref').textContent   = fv('db-ref') + ' dB';
+  $('v-pos').textContent   = pos.toFixed(2) + ' m';
+  $('v-res').textContent   = iv('resolution');
+
+  const band = freqBand(hz);
+  const fb = $('freq-band');
+  fb.textContent  = band.label;
+  fb.className    = 'freq-band ' + band.cls;
+
+  // depth badge: how far is source from current slice?
+  if (bounds) {
+    const axis = sv('axis');
+    const srcOnAxis = axis === 'z' ? sz : axis === 'y' ? sy : sx;
+    const diff = (srcOnAxis - pos).toFixed(1);
+    const badge = $('depth-badge');
+    if (Math.abs(srcOnAxis - pos) < 0.6) {
+      badge.className = 'depth-badge';
+      badge.textContent = '★ Source is ON this slice';
+    } else {
+      badge.className = 'depth-badge warn';
+      badge.textContent = `Source is ${diff > 0 ? '+' : ''}${diff} m from this slice`;
+    }
+  }
+}
+
+/* ── Air absorption text ────────────────────────────────────────────────── */
+function airAbsorptionStr(hz) {
+  const alpha = 0.004 * Math.pow(hz / 1000, 2);
+  return `≈ ${(alpha * 10).toFixed(3)} dB / 10 m`;
+}
+
+/* ── Debounced fetch + plot ─────────────────────────────────────────────── */
+function onChange() {
+  updateLabels();
+  clearTimeout(timer);
+  timer = setTimeout(fetchAndPlot, 280);
+}
+
+/* ── Fetch field data and render ────────────────────────────────────────── */
+async function fetchAndPlot() {
+  if (!bounds) return;
+
+  const params = {
+    src_x:      fv('src-x'),
+    src_y:      fv('src-y'),
+    src_z:      fv('src-z'),
+    frequency:  fv('freq'),
+    db_ref:     fv('db-ref'),
+    axis:       sv('axis'),
+    pos:        fv('slice-pos'),
+    resolution: iv('resolution'),
+  };
+
+  setStatus('Computing acoustic field…', 'loading');
+
+  let data;
+  try {
+    const res = await fetch('/api/slice', {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body:    JSON.stringify(params),
+    });
+    data = await res.json();
+  } catch (e) {
+    setStatus('Error: ' + e.message);
+    return;
+  }
+
+  const dbMax   = fv('db-max');
+  const dynRng  = fv('dyn-range');
+  const dbMin   = dbMax - dynRng;
+
+  /* ── Heatmap trace (smooth, masked) ───────────────────────────────────── */
+  const heatmap = {
+    type:          'heatmap',
+    x:             data.u,
+    y:             data.v,
+    z:             data.spl,          // NaN → transparent
+    zmin:          dbMin,
+    zmax:          dbMax,
+    colorscale:    'Jet',
+    zsmooth:       'best',            // ← THE key fix: bilinear interpolation
+    connectgaps:   false,             // NaN stays NaN (exterior = transparent)
+    colorbar: {
+      title:      { text: 'SPL (dB)', font: { color: '#e6edf3', size: 11 }, side: 'right' },
+      tickfont:   { color: '#e6edf3', size: 10 },
+      len:        0.85,
+      thickness:  14,
+      x:          1.01,
+    },
+    hovertemplate: `${data.xlabel}: %{x:.1f} m<br>${data.ylabel}: %{y:.1f} m<br><b>SPL: %{z:.1f} dB</b><extra></extra>`,
+    name: 'SPL field',
+  };
+
+  /* ── Source marker ────────────────────────────────────────────────────── */
+  //  Project the 3-D source onto the 2-D slice plane
+  const srcOnSlice = {
+    x: [data.src_u],
+    y: [data.src_v],
+  };
+
+  const srcMarker = {
+    type:         'scatter',
+    x:            srcOnSlice.x,
+    y:            srcOnSlice.y,
+    mode:         'markers+text',
+    marker: {
+      symbol: 'star',
+      size:   18,
+      color:  '#ff4444',
+      line:   { color: '#ffffff', width: 2 },
+    },
+    text:         ['  Source'],
+    textposition: 'middle right',
+    textfont:     { color: '#ff7777', size: 12, family: 'Segoe UI, system-ui' },
+    name:         'Noise Source',
+    hovertemplate:
+      `<b>🔊 Noise Source</b><br>` +
+      `${data.xlabel.replace(' (m)','')} = %{x:.2f} m<br>` +
+      `${data.ylabel.replace(' (m)','')} = %{y:.2f} m<br>` +
+      `(3-D projection onto ${data.axis?.toUpperCase() ?? ''}-slice)<extra></extra>`,
+  };
+
+  /* ── Source pulse ring (animated circle around source) ────────────────── */
+  const nRings = 5;
+  const ringTraces = [];
+  const rMax = Math.min(
+    (bounds.bounds_max[0]-bounds.bounds_min[0]),
+    (bounds.bounds_max[1]-bounds.bounds_min[1])
+  ) * 0.08;
+
+  for (let k = 0; k < nRings; k++) {
+    const r = rMax * (k + 1) / nRings;
+    const theta = Array.from({length: 61}, (_, i) => i * Math.PI * 2 / 60);
+    ringTraces.push({
+      type:  'scatter',
+      x:     theta.map(t => data.src_u + r * Math.cos(t)),
+      y:     theta.map(t => data.src_v + r * Math.sin(t)),
+      mode:  'lines',
+      line:  { color: `rgba(255,68,68,${0.5 - k*0.09})`, width: 1.2, dash: 'dot' },
+      hoverinfo: 'skip',
+      showlegend: false,
+      name: `ring_${k}`,
+    });
+  }
+
+  /* ── Layout ───────────────────────────────────────────────────────────── */
+  const axTitle = hz => (hz >= 1000 ? (hz/1000).toFixed(1)+' kHz' : hz+' Hz');
+
+  const layout = {
+    paper_bgcolor: '#0d1117',
+    plot_bgcolor:  '#0d1117',
+    font: { color: '#e6edf3', family: 'Segoe UI, system-ui, sans-serif', size: 11 },
+
+    xaxis: {
+      title:         { text: data.xlabel, font: { color: '#8b949e', size: 11 } },
+      gridcolor:     '#21262d',
+      zerolinecolor: '#30363d',
+      color:         '#8b949e',
+      scaleanchor:   'y',        // equal aspect ratio → room not distorted
+      constrain:     'domain',
+    },
+    yaxis: {
+      title:         { text: data.ylabel, font: { color: '#8b949e', size: 11 } },
+      gridcolor:     '#21262d',
+      zerolinecolor: '#30363d',
+      color:         '#8b949e',
+    },
+
+    title: {
+      text: `Acoustic Field — ${sv('axis').toUpperCase()} = ${fv('slice-pos').toFixed(2)} m &nbsp;|&nbsp; ${axTitle(fv('freq'))} &nbsp;|&nbsp; ${dbMin.toFixed(0)}–${dbMax} dB`,
+      font: { color: '#58a6ff', size: 13 },
+      x: 0.5, xanchor: 'center',
+      pad: { t: 6 },
+    },
+
+    margin: { l: 55, r: 80, t: 50, b: 50 },
+
+    legend: {
+      x: 0.01, y: 0.01,
+      bgcolor:     'rgba(22,27,34,0.85)',
+      bordercolor: '#30363d',
+      borderwidth: 1,
+      font: { color: '#e6edf3', size: 11 },
+    },
+
+    annotations: [{
+      text:      `Air absorption @ ${axTitle(fv('freq'))}: ${airAbsorptionStr(fv('freq'))}`,
+      showarrow: false,
+      xref:      'paper', yref: 'paper',
+      x: 1.0, y: -0.04,
+      xanchor: 'right', yanchor: 'top',
+      font: { color: '#8b949e', size: 10 },
+    }],
+  };
+
+  const config = {
+    responsive:              true,
+    displayModeBar:          true,
+    modeBarButtonsToRemove:  ['lasso2d', 'select2d'],
+    toImageButtonOptions:    { format: 'png', filename: 'acoustic_field' },
+  };
+
+  const traces = [heatmap, ...ringTraces, srcMarker];
+
+  if (!rendered) {
+    Plotly.newPlot('plot', traces, layout, config);
+    rendered = true;
+  } else {
+    Plotly.react('plot', traces, layout, config);
+  }
+
+  /* ── Update stats panel ───────────────────────────────────────────────── */
+  $('spl-stats').style.display = 'block';
+  $('stat-min').textContent = data.spl_min.toFixed(1) + ' dB';
+  $('stat-max').textContent = data.spl_max.toFixed(1) + ' dB';
+  $('stat-air').textContent = airAbsorptionStr(fv('freq'));
+
+  setStatus(
+    `✓ ${iv('resolution')}×${iv('resolution')} grid | ` +
+    `SPL ${data.spl_min.toFixed(1)}–${data.spl_max.toFixed(1)} dB | ` +
+    `Src (${fv('src-x').toFixed(1)}, ${fv('src-y').toFixed(1)}, ${fv('src-z').toFixed(1)}) m`,
+    'ready'
+  );
+}
+
+/* ── Boot: fetch room bounds → init sliders → first render ─────────────── */
+fetch('/api/info')
+  .then(r => r.json())
+  .then(info => {
+    bounds = info;
+    const bmin = info.bounds_min;
+    const bmax = info.bounds_max;
+    const mid  = i => (bmin[i] + bmax[i]) / 2;
+
+    setRange('src-x',     bmin[0], bmax[0], mid(0), 0.5);
+    setRange('src-y',     bmin[1], bmax[1], mid(1), 0.5);
+    setRange('src-z',     bmin[2], bmax[2], mid(2), 0.1);
+    setRange('slice-pos', bmin[2], bmax[2], mid(2), 0.1);
+
+    // Attach all listeners
+    ['src-x','src-y','src-z','freq','db-max','dyn-range','db-ref','slice-pos','resolution']
+      .forEach(id => $(id).addEventListener('input', onChange));
+
+    $('axis').addEventListener('change', () => {
+      const ax  = sv('axis');
+      const idx = ax === 'x' ? 0 : ax === 'y' ? 1 : 2;
+      setRange('slice-pos', bmin[idx], bmax[idx], (bmin[idx]+bmax[idx])/2, 0.1);
+      onChange();
+    });
+
+    updateLabels();
+    fetchAndPlot();
+  })
+  .catch(e => setStatus('Failed to connect to backend: ' + e.message));
+</script>
+</body>
+</html>

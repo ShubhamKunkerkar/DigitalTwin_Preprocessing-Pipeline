@@ -1,216 +1,197 @@
 """
-Acoustic Digital Twin — Streamlit app.
-Run: streamlit run app.py
+Acoustic Digital Twin — Flask Backend
+Serves the 2-D slice acoustic field computed by the trained SDF-PINN.
 """
-from __future__ import annotations
 
-import glob
+import warnings
+warnings.filterwarnings("ignore")
+
 import os
-
 import numpy as np
-import pandas as pd
-import plotly.graph_objects as go
-import streamlit as st
 import torch
 import trimesh
-from physicsnemo.models.mlp.fully_connected import FullyConnected
+from flask import Flask, jsonify, request, send_from_directory
 
-CHECKPOINT   = "acoustic_net.pth"
-STL_PATH     = "Twin_006.stl"
-STL_Z        = 2.6
-PREPROCESSED = "Preprocessed_Datasets"
-FREQ_BANDS   = [
-    100, 125, 160, 200, 250, 315, 400, 500, 630, 800,
-    1000, 1250, 1600, 2000, 2500, 3150, 4000, 5000,
-    6300, 8000, 10000, 12500, 16000,
-]
+app = Flask(__name__, static_folder=".")
+
+# ── Global model state ────────────────────────────────────────────────────────
+_M = {}   # holds net, device, mesh, bounds
 
 
-# ── Inference ─────────────────────────────────────────────────────────────────
+def init():
+    """Load model + STL once at startup."""
+    from physicsnemo.models.mlp.fully_connected import FullyConnected
 
-@st.cache_resource
-def load_model(path):
+    CKPT = "acoustic_net_3d.pth"
+    STL  = "Twin_006.stl"
+
+    if not os.path.isfile(CKPT):
+        raise FileNotFoundError(f"Checkpoint not found: {CKPT}  — run train.py first.")
+    if not os.path.isfile(STL):
+        raise FileNotFoundError(f"STL file not found: {STL}")
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    if not os.path.isfile(path):
-        raise FileNotFoundError(f"Checkpoint not found: {path}. Run train.py first.")
-    ckpt = torch.load(path, map_location=device, weights_only=False)
-    net = FullyConnected(in_features=4, out_features=1, num_layers=6, layer_size=256)
+    print(f"[init] Device: {device}")
+
+    ckpt = torch.load(CKPT, map_location=device, weights_only=False)
+    net  = FullyConnected(in_features=6, out_features=1, num_layers=6, layer_size=256)
     net.load_state_dict(ckpt["model_state_dict"])
     net.eval().to(device)
-    return net, ckpt["stats"], device
+    print("[init] Model loaded.")
+
+    mesh = trimesh.load(STL, force="mesh")
+    print(f"[init] Mesh loaded — {len(mesh.vertices)} verts, {len(mesh.faces)} faces")
+
+    _M.update(
+        net    = net,
+        device = device,
+        mesh   = mesh,
+        b_min  = np.array(ckpt["bounds_min"], dtype=np.float32),
+        b_max  = np.array(ckpt["bounds_max"], dtype=np.float32),
+    )
+    print("[init] Ready.\n")
 
 
-def w_to_spl(w: np.ndarray) -> np.ndarray:
-    return 10.0 * np.log10(np.maximum(w, 1e-20) * 1e6)
+# ── Routes ────────────────────────────────────────────────────────────────────
+
+@app.route("/")
+def index():
+    return send_from_directory(".", "index.html")
 
 
-def predict_grid(net, stats, x_lin, y_lin, t, freq, db_offset, device):
-    s = stats
-    RX, RY = np.meshgrid(x_lin, y_lin)
-    rx = RX.ravel().astype(np.float32)
-    ry = RY.ravel().astype(np.float32)
-    n  = len(rx)
+@app.route("/api/info")
+def api_info():
+    """Return room bounding box so the frontend can set slider limits."""
+    return jsonify(
+        bounds_min = _M["b_min"].tolist(),
+        bounds_max = _M["b_max"].tolist(),
+    )
 
-    def norm(a, m, sd):
-        return np.full(n, (a - m) / (sd + 1e-8), dtype=np.float32)
 
+@app.route("/api/slice", methods=["POST"])
+def api_slice():
+    """
+    Compute a 2-D acoustic field slice and return SPL values.
+
+    Body JSON:
+      src_x, src_y, src_z  — virtual source position (m)
+      frequency             — Hz  (100–8000)
+      db_ref                — reference SPL offset (dB)
+      axis                  — 'x' | 'y' | 'z'  (slice normal axis)
+      pos                   — slice position along that axis (m)
+      resolution            — grid points per side (30–120)
+    """
+    d    = request.get_json(force=True)
+    sx   = float(d.get("src_x",   0))
+    sy   = float(d.get("src_y",   0))
+    sz   = float(d.get("src_z",   0))
+    freq = float(d.get("frequency", 1000))
+    db_ref = float(d.get("db_ref", 120))
+    axis = d.get("axis", "z")
+    pos  = float(d.get("pos",    0))
+    res  = min(120, max(20, int(d.get("resolution", 70))))
+
+    b_min  = _M["b_min"]
+    b_max  = _M["b_max"]
+    net    = _M["net"]
+    device = _M["device"]
+    mesh   = _M["mesh"]
+
+    # ── Build 2-D sampling grid on the slice plane ────────────────────────────
+    if axis == "z":
+        u = np.linspace(b_min[0], b_max[0], res, dtype=np.float32)
+        v = np.linspace(b_min[1], b_max[1], res, dtype=np.float32)
+        U, V = np.meshgrid(u, v)
+        rx = U.ravel(); ry = V.ravel()
+        rz = np.full(res * res, pos, dtype=np.float32)
+        xlabel, ylabel = "X (m)", "Y (m)"
+        # source projected onto this slice
+        src_u, src_v = sx, sy
+        src_on_axis  = sz          # source's coord on the sliced axis
+
+    elif axis == "y":
+        u = np.linspace(b_min[0], b_max[0], res, dtype=np.float32)
+        v = np.linspace(b_min[2], b_max[2], res, dtype=np.float32)
+        U, V = np.meshgrid(u, v)
+        rx = U.ravel(); rz = V.ravel()
+        ry = np.full(res * res, pos, dtype=np.float32)
+        xlabel, ylabel = "X (m)", "Z (m)"
+        src_u, src_v = sx, sz
+        src_on_axis  = sy
+
+    else:  # x
+        u = np.linspace(b_min[1], b_max[1], res, dtype=np.float32)
+        v = np.linspace(b_min[2], b_max[2], res, dtype=np.float32)
+        U, V = np.meshgrid(u, v)
+        ry = U.ravel(); rz = V.ravel()
+        rx = np.full(res * res, pos, dtype=np.float32)
+        xlabel, ylabel = "Y (m)", "Z (m)"
+        src_u, src_v = sy, sz
+        src_on_axis  = sx
+
+    pts = np.column_stack([rx, ry, rz])
+
+    # ── Inside-room mask ──────────────────────────────────────────────────────
+    inside = mesh.contains(pts)
+
+    # ── SDF (distance to nearest wall) for interior points only ───────────────
+    sdf_vals = np.zeros(len(pts), dtype=np.float32)
+    if inside.any():
+        _, dists, _ = trimesh.proximity.closest_point(mesh, pts[inside])
+        sdf_vals[inside] = dists.astype(np.float32)
+
+    # ── Neural network inference ───────────────────────────────────────────────
     inp = np.column_stack([
-        (rx - s["x_mean"]) / (s["x_std"] + 1e-8),
-        (ry - s["y_mean"]) / (s["y_std"] + 1e-8),
-        norm(t,    s["t_mean"], s["t_std"]),
-        norm(freq, s["f_mean"], s["f_std"]),
+        rx, ry, rz,
+        np.full_like(rx, sx),
+        np.full_like(ry, sy),
+        np.full_like(rz, sz),
     ])
-
     with torch.no_grad():
-        w_norm = net(torch.tensor(inp, device=device)).cpu().numpy().ravel()
+        nn_out = net(torch.tensor(inp, device=device)).cpu().numpy().ravel()
 
-    w = w_norm * s["w_std"] + s["w_mean"]
-    return (w_to_spl(w) + db_offset).reshape(RX.shape)
+    # ── Exact Ansatz: w = NN * tanh(SDF)  →  w=0 at every wall ───────────────
+    w = np.zeros_like(nn_out)
+    w[inside] = nn_out[inside] * np.tanh(sdf_vals[inside])
 
+    # ── Frequency-dependent air absorption (ISO 9613-1 approximation) ─────────
+    # alpha ~ 0.004 * (f/1000)^2  dB/m  (20°C, 50% RH)
+    alpha_db_m = 0.004 * (freq / 1000.0) ** 2
+    r_src = np.sqrt((rx - sx)**2 + (ry - sy)**2 + (rz - sz)**2)
+    air_loss = alpha_db_m * r_src           # dB
 
-# ── Data helpers ──────────────────────────────────────────────────────────────
+    # ── Convert energy → SPL ──────────────────────────────────────────────────
+    spl = 10.0 * np.log10(np.maximum(w, 1e-12)) + db_ref - air_loss
 
-@st.cache_data
-def load_tracks():
-    return {
-        os.path.basename(p).replace("_track.csv", ""): pd.read_csv(p)
-        for p in glob.glob(os.path.join(PREPROCESSED, "*_track.csv"))
-    }
+    # Exterior → NaN  (Plotly heatmap renders these as transparent / masked)
+    spl[~inside] = np.nan
 
+    spl_2d = spl.reshape(res, res)
 
-@st.cache_data
-def spatial_bounds(padding=1.0):
-    df = pd.concat(load_tracks().values())
-    return {
-        "x_min": df["X"].min() - padding, "x_max": df["X"].max() + padding,
-        "y_min": df["Y"].min() - padding, "y_max": df["Y"].max() + padding,
-        "seg_max": int(df["segment"].max()),
-    }
+    # JSON-safe: replace NaN → None
+    spl_list = [
+        [None if np.isnan(v) else round(float(v), 2) for v in row]
+        for row in spl_2d
+    ]
 
-
-def wall_lines():
-    if not os.path.isfile(STL_PATH):
-        return []
-    try:
-        mesh = trimesh.load(STL_PATH)
-        segs, face_idx = trimesh.intersections.mesh_plane(
-            mesh, [0, 0, 1], [0, 0, STL_Z], return_faces=True
-        )
-        if segs is None:
-            return []
-        normals = mesh.face_normals[face_idx]
-        return [
-            (seg[0, :2], seg[1, :2])
-            for seg, n in zip(segs, normals)
-            if np.linalg.norm(n[:2]) > 1e-3 and np.linalg.norm(seg[1, :2] - seg[0, :2]) > 1e-6
-        ]
-    except Exception:
-        return []
+    valid = spl_2d[~np.isnan(spl_2d)]
+    return jsonify(
+        spl        = spl_list,
+        u          = u.tolist(),
+        v          = v.tolist(),
+        xlabel     = xlabel,
+        ylabel     = ylabel,
+        src_u      = float(src_u),
+        src_v      = float(src_v),
+        src_on_axis= float(src_on_axis),
+        slice_pos  = float(pos),
+        axis       = axis,
+        spl_min    = float(valid.min()) if len(valid) else 0.0,
+        spl_max    = float(valid.max()) if len(valid) else 100.0,
+    )
 
 
-# ── UI ────────────────────────────────────────────────────────────────────────
-
-st.set_page_config(page_title="Acoustic Digital Twin", layout="wide")
-st.title("Acoustic Digital Twin")
-
-bounds = spatial_bounds()
-
-with st.sidebar:
-    st.header("Model")
-    ckpt = st.text_input("Checkpoint", CHECKPOINT)
-    res  = st.slider("Grid resolution", 30, 120, 60, 10)
-
-    st.header("Level")
-    db_off = st.slider("Level offset (dB)", -30.0, 30.0, 0.0, 0.5)
-
-    st.header("Scene")
-    seg     = st.slider("Time segment", 1, bounds["seg_max"], 1)
-    t_sec   = float(seg) * 60.0
-    st.caption(f"t = {t_sec:.0f} s")
-    freq_hz = st.selectbox("Frequency (Hz)", FREQ_BANDS, index=9)
-
-    st.header("Overlay")
-    show_meas = st.checkbox("Show measured sensors", True)
-    rooms     = st.multiselect("Rooms", sorted(load_tracks().keys()), default=["B304", "B309"])
-
-try:
-    net, stats, device = load_model(ckpt)
-    st.sidebar.success(f"Model loaded ({device})")
-except FileNotFoundError as e:
-    st.error(str(e))
-    st.stop()
-
-
-@st.cache_data(show_spinner="Running inference...")
-def get_field(_ckpt, seg, fhz, db, res, bnd):
-    x_lin = np.linspace(bnd["x_min"], bnd["x_max"], res)
-    y_lin = np.linspace(bnd["y_min"], bnd["y_max"], res)
-    z = predict_grid(net, stats, x_lin, y_lin, float(seg) * 60.0, float(fhz), db, device)
-    return x_lin, y_lin, z
-
-
-x_lin, y_lin, spl_z = get_field(ckpt, seg, freq_hz, db_off, res, bounds)
-
-# ── Figure ────────────────────────────────────────────────────────────────────
-
-fig = go.Figure()
-
-fig.add_trace(go.Heatmap(
-    x=x_lin, y=y_lin, z=spl_z,
-    colorscale="Turbo",
-    colorbar=dict(title="SPL (dB)"),
-    hovertemplate="X=%{x:.2f}<br>Y=%{y:.2f}<br>%{z:.1f} dB<extra></extra>",
-))
-
-for p1, p2 in wall_lines():
-    fig.add_trace(go.Scatter(
-        x=[p1[0], p2[0]], y=[p1[1], p2[1]],
-        mode="lines", line=dict(color="white", width=1),
-        showlegend=False, hoverinfo="skip",
-    ))
-
-if show_meas:
-    tracks = load_tracks()
-    for room in rooms:
-        if room not in tracks:
-            continue
-        sub = tracks[room]
-        sub = sub[(sub["segment"] == seg) & (sub["band"] == float(freq_hz))]
-        if sub.empty:
-            continue
-        fig.add_trace(go.Scatter(
-            x=sub["X"], y=sub["Y"], mode="markers",
-            marker=dict(size=9, symbol="circle-open", line=dict(width=2)),
-            name=f"Measured {room}",
-            text=[f"{v:.1f} dB" for v in sub["spl"]],
-            hovertemplate="%{text}<br>X=%{x:.2f}, Y=%{y:.2f}<extra></extra>",
-        ))
-
-fig.update_layout(
-    title=f"SPL | seg={seg} (t={t_sec:.0f}s) | {freq_hz} Hz | offset {db_off:+.1f} dB",
-    xaxis_title="X (m)", yaxis_title="Y (m)",
-    yaxis_scaleanchor="x", yaxis_scaleratio=1,
-    height=700, template="plotly_dark",
-)
-
-col1, col2 = st.columns([3, 1])
-with col1:
-    st.plotly_chart(fig, use_container_width=True)
-with col2:
-    st.subheader("Summary")
-    st.write(f"**SPL range:** {spl_z.min():.1f} – {spl_z.max():.1f} dB")
-    st.write(f"**Grid:** {res}×{res} = {res**2} points")
-
-# ── Point probe ───────────────────────────────────────────────────────────────
-
-st.subheader("Point probe")
-c1, c2, c3 = st.columns(3)
-px = c1.number_input("X (m)", value=float(bounds["x_min"]))
-py = c2.number_input("Y (m)", value=float(bounds["y_min"]))
-if c3.button("Predict"):
-    spl_pt = predict_grid(
-        net, stats,
-        np.array([px]), np.array([py]),
-        t_sec, float(freq_hz), db_off, device,
-    ).ravel()[0]
-    st.success(f"SPL = {spl_pt:.2f} dB")
+# ── Entry point ───────────────────────────────────────────────────────────────
+if __name__ == "__main__":
+    init()
+    app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
