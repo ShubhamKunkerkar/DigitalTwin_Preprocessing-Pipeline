@@ -334,7 +334,18 @@
 
       <div class="param-row">
         <div class="param-label">
-          <span class="param-name">Max SPL (display ceiling)</span>
+          <span class="param-name">Source Power offset</span>
+          <span class="param-val" id="v-srcdb">+0 dB</span>
+        </div>
+        <input type="range" id="source-db" min="-40" max="40" step="1" value="0">
+        <div style="display:flex;justify-content:space-between;margin-top:3px;color:var(--muted);font-size:9px;">
+          <span>−40 dB (quiet)</span><span>ref</span><span>+40 dB (loud)</span>
+        </div>
+      </div>
+
+      <div class="param-row">
+        <div class="param-label">
+          <span class="param-name">Display ceiling (SPL max)</span>
           <span class="param-val" id="v-dbmax">100 dB</span>
         </div>
         <input type="range" id="db-max" min="50" max="140" step="5" value="100">
@@ -342,18 +353,10 @@
 
       <div class="param-row">
         <div class="param-label">
-          <span class="param-name">Dynamic Range</span>
+          <span class="param-name">Dynamic range shown</span>
           <span class="param-val" id="v-dr">40 dB</span>
         </div>
         <input type="range" id="dyn-range" min="10" max="80" step="5" value="40">
-      </div>
-
-      <div class="param-row">
-        <div class="param-label">
-          <span class="param-name">Reference Level (dB_ref)</span>
-          <span class="param-val" id="v-ref">120 dB</span>
-        </div>
-        <input type="range" id="db-ref" min="80" max="160" step="5" value="120">
       </div>
     </div>
 
@@ -464,7 +467,8 @@ function updateLabels() {
   $('v-freq').textContent  = hz >= 1000 ? (hz/1000).toFixed(hz%1000===0?0:1)+' kHz' : hz+' Hz';
   $('v-dbmax').textContent = fv('db-max') + ' dB';
   $('v-dr').textContent    = fv('dyn-range') + ' dB';
-  $('v-ref').textContent   = fv('db-ref') + ' dB';
+  const sdbVal = fv('source-db');
+  $('v-srcdb').textContent = (sdbVal >= 0 ? '+' : '') + sdbVal.toFixed(0) + ' dB';
   $('v-pos').textContent   = pos.toFixed(2) + ' m';
   $('v-res').textContent   = iv('resolution');
 
@@ -511,7 +515,7 @@ async function fetchAndPlot() {
     src_y:      fv('src-y'),
     src_z:      fv('src-z'),
     frequency:  fv('freq'),
-    db_ref:     fv('db-ref'),
+    source_db:  fv('source-db'),
     axis:       sv('axis'),
     pos:        fv('slice-pos'),
     resolution: iv('resolution'),
@@ -705,7 +709,7 @@ fetch('/api/info')
     setRange('slice-pos', bmin[2], bmax[2], mid(2), 0.1);
 
     // Attach all listeners
-    ['src-x','src-y','src-z','freq','db-max','dyn-range','db-ref','slice-pos','resolution']
+    ['src-x','src-y','src-z','freq','db-max','dyn-range','source-db','slice-pos','resolution']
       .forEach(id => $(id).addEventListener('input', onChange));
 
     $('axis').addEventListener('change', () => {
