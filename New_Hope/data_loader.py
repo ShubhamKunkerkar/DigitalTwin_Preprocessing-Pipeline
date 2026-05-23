@@ -5,26 +5,19 @@ import numpy as np
 import pandas as pd
 import trimesh
 
-KNOWN_SOURCE = (20.0, 0.0)
-
-
 def load_training_data(preprocessed_dir="Preprocessed_Datasets"):
     csv_files = glob.glob(os.path.join(preprocessed_dir, "*_track.csv"))
     df = pd.concat([pd.read_csv(f) for f in csv_files], ignore_index=True)
 
-    src_x = np.full(len(df), KNOWN_SOURCE[0], dtype=np.float32)
-    src_y = np.full(len(df), KNOWN_SOURCE[1], dtype=np.float32)
+    # No assumed point source — each sensor location IS the query point
     recv_x = df["X"].to_numpy(np.float32)
     recv_y = df["Y"].to_numpy(np.float32)
     t      = (df["segment"] * 60.0).to_numpy(np.float32)
     freq   = df["band"].to_numpy(np.float32)
     w      = (10 ** (df["spl"].to_numpy(np.float32) / 10.0) / 1e6)
 
-    # Source and receiver share the same spatial normalisation
-    all_x = np.concatenate([src_x, recv_x])
-    all_y = np.concatenate([src_y, recv_y])
-    x_mean, x_std = all_x.mean(), all_x.std()
-    y_mean, y_std = all_y.mean(), all_y.std()
+    x_mean, x_std = recv_x.mean(), recv_x.std()
+    y_mean, y_std = recv_y.mean(), recv_y.std()
     t_mean, t_std = t.mean(), t.std()
     f_mean, f_std = freq.mean(), freq.std()
     w_mean, w_std = w.mean(), w.std()
@@ -41,8 +34,6 @@ def load_training_data(preprocessed_dir="Preprocessed_Datasets"):
     )
 
     return {
-        "src_x":  norm(src_x,  x_mean, x_std),
-        "src_y":  norm(src_y,  y_mean, y_std),
         "recv_x": norm(recv_x, x_mean, x_std),
         "recv_y": norm(recv_y, y_mean, y_std),
         "t":      norm(t,      t_mean, t_std),

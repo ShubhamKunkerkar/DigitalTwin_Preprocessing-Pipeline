@@ -9,7 +9,7 @@ CHECKPOINT = "acoustic_net.pth"
 
 def load_model():
     ckpt = torch.load(CHECKPOINT, map_location="cpu", weights_only=False)
-    net = FullyConnected(in_features=6, out_features=1, num_layers=6, layer_size=256)
+    net = FullyConnected(in_features=4, out_features=1, num_layers=6, layer_size=256)
     net.load_state_dict(ckpt["model_state_dict"])
     net.eval()
     return net, ckpt["stats"]
@@ -17,12 +17,10 @@ def load_model():
 def predict_spl(net, s, rows):
     def n(a, m, sd): return (a - m) / (sd + 1e-8)
     inp = np.column_stack([
-        n(np.full(len(rows), 20.0), s["x_mean"], s["x_std"]),
-        n(np.full(len(rows),  0.0), s["y_mean"], s["y_std"]),
-        n(rows["X"].values,         s["x_mean"], s["x_std"]),
-        n(rows["Y"].values,         s["y_mean"], s["y_std"]),
+        n(rows["X"].values,              s["x_mean"], s["x_std"]),
+        n(rows["Y"].values,              s["y_mean"], s["y_std"]),
         n(rows["segment"].values * 60.0, s["t_mean"], s["t_std"]),
-        n(rows["band"].values,      s["f_mean"], s["f_std"]),
+        n(rows["band"].values,           s["f_mean"], s["f_std"]),
     ]).astype(np.float32)
     with torch.no_grad():
         w_norm = net(torch.tensor(inp)).numpy().ravel()

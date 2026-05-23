@@ -16,7 +16,6 @@ import trimesh
 from physicsnemo.models.mlp.fully_connected import FullyConnected
 
 CHECKPOINT   = "acoustic_net.pth"
-DEFAULT_SRC  = (20.0, 0.0)
 STL_PATH     = "Twin_006.stl"
 STL_Z        = 2.6
 PREPROCESSED = "Preprocessed_Datasets"
@@ -35,7 +34,7 @@ def load_model(path):
     if not os.path.isfile(path):
         raise FileNotFoundError(f"Checkpoint not found: {path}. Run train.py first.")
     ckpt = torch.load(path, map_location=device, weights_only=False)
-    net = FullyConnected(in_features=6, out_features=1, num_layers=6, layer_size=256)
+    net = FullyConnected(in_features=4, out_features=1, num_layers=6, layer_size=256)
     net.load_state_dict(ckpt["model_state_dict"])
     net.eval().to(device)
     return net, ckpt["stats"], device
@@ -45,7 +44,7 @@ def w_to_spl(w: np.ndarray) -> np.ndarray:
     return 10.0 * np.log10(np.maximum(w, 1e-20) * 1e6)
 
 
-def predict_grid(net, stats, src_x, src_y, x_lin, y_lin, t, freq, db_offset, device):
+def predict_grid(net, stats, x_lin, y_lin, t, freq, db_offset, device):
     s = stats
     RX, RY = np.meshgrid(x_lin, y_lin)
     rx = RX.ravel().astype(np.float32)
@@ -56,8 +55,6 @@ def predict_grid(net, stats, src_x, src_y, x_lin, y_lin, t, freq, db_offset, dev
         return np.full(n, (a - m) / (sd + 1e-8), dtype=np.float32)
 
     inp = np.column_stack([
-        norm(src_x, s["x_mean"], s["x_std"]),
-        norm(src_y, s["y_mean"], s["y_std"]),
         (rx - s["x_mean"]) / (s["x_std"] + 1e-8),
         (ry - s["y_mean"]) / (s["y_std"] + 1e-8),
         norm(t,    s["t_mean"], s["t_std"]),
@@ -123,9 +120,7 @@ with st.sidebar:
     ckpt = st.text_input("Checkpoint", CHECKPOINT)
     res  = st.slider("Grid resolution", 30, 120, 60, 10)
 
-    st.header("Source")
-    src_x  = st.slider("Source X (m)", bounds["x_min"], bounds["x_max"], float(DEFAULT_SRC[0]))
-    src_y  = st.slider("Source Y (m)", bounds["y_min"], bounds["y_max"], float(DEFAULT_SRC[1]))
+    st.header("Level")
     db_off = st.slider("Level offset (dB)", -30.0, 30.0, 0.0, 0.5)
 
     st.header("Scene")
@@ -147,14 +142,14 @@ except FileNotFoundError as e:
 
 
 @st.cache_data(show_spinner="Running inference...")
-def get_field(_ckpt, sx, sy, seg, fhz, db, res, bnd):
+def get_field(_ckpt, seg, fhz, db, res, bnd):
     x_lin = np.linspace(bnd["x_min"], bnd["x_max"], res)
     y_lin = np.linspace(bnd["y_min"], bnd["y_max"], res)
-    z = predict_grid(net, stats, sx, sy, x_lin, y_lin, float(seg) * 60.0, float(fhz), db, device)
+    z = predict_grid(net, stats, x_lin, y_lin, float(seg) * 60.0, float(fhz), db, device)
     return x_lin, y_lin, z
 
 
-x_lin, y_lin, spl_z = get_field(ckpt, src_x, src_y, seg, freq_hz, db_off, res, bounds)
+x_lin, y_lin, spl_z = get_field(ckpt, seg, freq_hz, db_off, res, bounds)
 
 # ── Figure ────────────────────────────────────────────────────────────────────
 
@@ -173,12 +168,6 @@ for p1, p2 in wall_lines():
         mode="lines", line=dict(color="white", width=1),
         showlegend=False, hoverinfo="skip",
     ))
-
-fig.add_trace(go.Scatter(
-    x=[src_x], y=[src_y], mode="markers+text",
-    marker=dict(size=14, color="red", symbol="star"),
-    text=["Source"], textposition="top center", name="Source",
-))
 
 if show_meas:
     tracks = load_tracks()
@@ -209,7 +198,6 @@ with col1:
     st.plotly_chart(fig, use_container_width=True)
 with col2:
     st.subheader("Summary")
-    st.write(f"**Source:** ({src_x:.2f}, {src_y:.2f})")
     st.write(f"**SPL range:** {spl_z.min():.1f} – {spl_z.max():.1f} dB")
     st.write(f"**Grid:** {res}×{res} = {res**2} points")
 
@@ -217,11 +205,11 @@ with col2:
 
 st.subheader("Point probe")
 c1, c2, c3 = st.columns(3)
-px = c1.number_input("X (m)", value=float(src_x))
-py = c2.number_input("Y (m)", value=float(src_y))
+px = c1.number_input("X (m)", value=float(bounds["x_min"]))
+py = c2.number_input("Y (m)", value=float(bounds["y_min"]))
 if c3.button("Predict"):
     spl_pt = predict_grid(
-        net, stats, src_x, src_y,
+        net, stats,
         np.array([px]), np.array([py]),
         t_sec, float(freq_hz), db_off, device,
     ).ravel()[0]
