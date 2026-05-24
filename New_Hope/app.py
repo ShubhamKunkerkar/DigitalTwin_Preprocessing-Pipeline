@@ -7,10 +7,13 @@ Model inputs: (X, Y, Z, SrcX, SrcY, SrcZ, f_norm)   [7 total]
 
 Air volume = OUTSIDE the mesh, clipped to bounding box.
 Mesh interior is masked as NaN (solid geometry → transparent in heatmap).
+
+Default z-slice = Z_MEAS (1.2 m) — matches the measurement plane used in training.
 """
 
 import warnings
 warnings.filterwarnings("ignore")
+import threading
 
 import os
 import math
@@ -19,16 +22,19 @@ import torch
 import trimesh
 from flask import Flask, jsonify, request, send_from_directory
 
+from data_loader import Z_MEAS, FREQ_MIN, FREQ_MAX
+
 app = Flask(__name__, static_folder=".")
 
 _M = {}   # global model state
+_PROXIMITY_LOCK = threading.Lock()  # rtree is NOT thread-safe
 
 
 # ── Helper: distance to nearest bbox face (always ≥ 0 for points inside box) ──
 def _bbox_sdf(pts, bmin, bmax):
-    d_lo = pts - bmin          # (N, 3)
-    d_hi = bmax - pts          # (N, 3)
-    return np.minimum(d_lo, d_hi).min(axis=1)   # (N,)
+    d_lo = pts - bmin
+    d_hi = bmax - pts
+    return np.minimum(d_lo, d_hi).min(axis=1)
 
 
 def init():
@@ -48,15 +54,17 @@ def init():
     ckpt = torch.load(CKPT, map_location=device, weights_only=False)
 
     in_features = ckpt.get("in_features", 7)
-    freq_min    = ckpt.get("freq_min",  63.0)
-    freq_max    = ckpt.get("freq_max", 8000.0)
+    freq_min    = ckpt.get("freq_min",  FREQ_MIN)
+    freq_max    = ckpt.get("freq_max",  FREQ_MAX)
+    z_meas      = ckpt.get("z_meas",   Z_MEAS)
+    n_rooms     = ckpt.get("n_rooms",  "unknown")
 
     net = FullyConnected(
         in_features=in_features, out_features=1, num_layers=6, layer_size=256
     )
     net.load_state_dict(ckpt["model_state_dict"])
     net.eval().to(device)
-    print(f"[init] Model loaded  (in_features={in_features})")
+    print(f"[init] Model loaded  (in_features={in_features}, rooms={n_rooms})")
 
     mesh = trimesh.load(STL, force="mesh")
     print(f"[init] Mesh: {len(mesh.vertices)} verts, {len(mesh.faces)} faces")
@@ -72,8 +80,12 @@ def init():
         freq_max    = freq_max,
         log_fmin    = math.log(freq_min),
         log_fspan   = math.log(freq_max) - math.log(freq_min),
+        z_meas      = z_meas,
+        n_rooms     = n_rooms,
     )
-    print("[init] Ready — air volume: EXTERIOR of mesh, inside bbox.\n")
+    print(f"[init] Ready — z_meas={z_meas} m, "
+          f"freq [{freq_min:.0f}–{freq_max:.0f} Hz], "
+          f"air vol: EXTERIOR of mesh.\n")
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
@@ -91,6 +103,8 @@ def api_info():
         freq_min    = _M["freq_min"],
         freq_max    = _M["freq_max"],
         in_features = _M["in_features"],
+        z_meas      = _M["z_meas"],      # measurement plane used in training
+        n_rooms     = _M["n_rooms"],     # how many rooms trained on
     )
 
 
@@ -99,10 +113,11 @@ def api_slice():
     """
     POST body (JSON):
       src_x, src_y, src_z  — source position (m)
-      frequency             — Hz
-      source_db             — source power re training reference (dB offset)
+      frequency             — Hz  (clamped to trained range)
+      source_db             — source power offset re training reference (dB)
       axis                  — 'x' | 'y' | 'z'
       pos                   — slice position along that axis (m)
+                              defaults to z_meas (1.2 m) for z-axis slices
       resolution            — grid points per side (20–120)
     """
     d = request.get_json(force=True)
@@ -113,8 +128,12 @@ def api_slice():
     freq      = float(d.get("frequency",  1000.0))
     source_db = float(d.get("source_db",  0.0))
     axis      = d.get("axis", "z")
-    pos       = float(d.get("pos",        0.0))
+    source_db = float(d.get("source_db",  0.0))
     res       = min(120, max(20, int(d.get("resolution", 70))))
+
+    # Default slice position: z_meas for z-axis (matches training data plane)
+    default_pos = _M["z_meas"] if axis == "z" else 0.0
+    pos = float(d.get("pos", default_pos))
 
     b_min  = _M["b_min"]
     b_max  = _M["b_max"]
@@ -124,8 +143,6 @@ def api_slice():
 
     # Clamp frequency to trained range
     freq = float(np.clip(freq, _M["freq_min"], _M["freq_max"]))
-
-    # Normalise frequency to [0, 1] on log scale (matches training)
     f_norm_val = (math.log(freq) - _M["log_fmin"]) / _M["log_fspan"]
 
     # ── 2-D sampling grid on the chosen slice plane ───────────────────────────
@@ -161,22 +178,17 @@ def api_slice():
 
     pts = np.column_stack([rx, ry, rz])
 
-    # ── CHANGED: exterior = air volume, interior = solid geometry ─────────────
-    inside   = mesh.contains(pts)      # True  → inside mesh  → solid → NaN
-    exterior = ~inside                 # False → outside mesh → air   → compute
+    # ── Exterior = air volume; interior = solid geometry ──────────────────────
+    inside   = mesh.contains(pts)
+    exterior = ~inside
 
-    # ── Combined SDF for exterior points: min(dist_to_mesh, dist_to_bbox_wall) ─
-    #   Matches the training ansatz exactly so tanh(SDF) → 0 on both boundaries.
+    # ── Combined SDF for exterior points (matches training ansatz) ────────────
     sdf_vals = np.zeros(len(pts), dtype=np.float32)
     if exterior.any():
         ext_pts = pts[exterior]
-
-        # Distance to mesh surface
-        _, dist_mesh, _ = trimesh.proximity.closest_point(mesh, ext_pts)
-
-        # Distance to nearest bbox face
-        dist_bbox = _bbox_sdf(ext_pts, b_min, b_max)
-
+        with _PROXIMITY_LOCK:
+            _, dist_mesh, _ = trimesh.proximity.closest_point(mesh, ext_pts)
+        dist_bbox        = _bbox_sdf(ext_pts, b_min, b_max)
         sdf_vals[exterior] = np.minimum(
             dist_mesh.astype(np.float32),
             dist_bbox.astype(np.float32),
@@ -194,35 +206,31 @@ def api_slice():
             f_col,
         ])
     else:
-        inp = np.column_stack([
-            rx, ry, rz,
-            np.full_like(rx, sx),
-            np.full_like(ry, sy),
-            np.full_like(rz, sz),
-        ])
+        # Legacy 6-input checkpoint fallback
+        inp = np.column_stack([rx, ry, rz,
+                               np.full_like(rx, sx),
+                               np.full_like(ry, sy),
+                               np.full_like(rz, sz)])
 
     with torch.no_grad():
         nn_out = net(torch.tensor(inp, device=device)).cpu().numpy().ravel()
 
-    # ── Exact Ansatz: w = NN · tanh(combined_SDF) ────────────────────────────
-    #   Applied only to exterior (air) points; interior stays zero.
+    # ── Ansatz: w = NN · tanh(combined_SDF) ──────────────────────────────────
     w = np.zeros_like(nn_out)
     w[exterior] = nn_out[exterior] * np.tanh(sdf_vals[exterior])
 
     # ── Convert to SPL ────────────────────────────────────────────────────────
-    spl = 10.0 * np.log10(np.maximum(w, 1e-12)) + 120.0
-
-    # ── Source power offset (pure post-processing, no retraining needed) ──────
+    spl  = 10.0 * np.log10(np.maximum(w, 1e-12)) + 120.0
     spl += source_db
 
-    # Fallback air absorption for old 6-input models
+    # Legacy 6-input air absorption fallback
     if _M["in_features"] == 6:
         alpha_db_m = 0.004 * (freq / 1000.0) ** 2
         r_src = np.sqrt((rx - sx)**2 + (ry - sy)**2 + (rz - sz)**2)
         spl -= alpha_db_m * r_src
 
-    # ── CHANGED: mask INTERIOR as NaN (solid geometry → transparent) ──────────
-    spl[inside] = np.nan     # was: spl[~inside] = np.nan
+    # ── Mask solid interior as NaN (transparent in heatmap) ───────────────────
+    spl[inside] = np.nan
 
     spl_2d = spl.reshape(res, res)
     valid  = spl_2d[~np.isnan(spl_2d)]
@@ -247,9 +255,11 @@ def api_slice():
         spl_max     = float(valid.max()) if len(valid) else 100.0,
         freq_used   = float(freq),
         f_norm      = float(f_norm_val),
+        z_meas      = float(_M["z_meas"]),
     )
 
 
 if __name__ == "__main__":
     init()
-    app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
+    port = int(os.environ.get("PORT", 5001))
+    app.run(host="0.0.0.0", port=port, debug=False, threaded=False)

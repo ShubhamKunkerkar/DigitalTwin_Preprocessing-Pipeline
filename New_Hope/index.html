@@ -703,19 +703,22 @@ fetch('/api/info')
     const bmax = info.bounds_max;
     const mid  = i => (bmin[i] + bmax[i]) / 2;
 
+    const zMeas = info.z_meas != null ? info.z_meas : mid(2); // measurement plane from training
+
     setRange('src-x',     bmin[0], bmax[0], mid(0), 0.5);
     setRange('src-y',     bmin[1], bmax[1], mid(1), 0.5);
     setRange('src-z',     bmin[2], bmax[2], mid(2), 0.1);
-    setRange('slice-pos', bmin[2], bmax[2], mid(2), 0.1);
+    setRange('slice-pos', bmin[2], bmax[2], zMeas,  0.1);  // default = measurement plane
 
     // Attach all listeners
     ['src-x','src-y','src-z','freq','db-max','dyn-range','source-db','slice-pos','resolution']
       .forEach(id => $(id).addEventListener('input', onChange));
 
     $('axis').addEventListener('change', () => {
-      const ax  = sv('axis');
-      const idx = ax === 'x' ? 0 : ax === 'y' ? 1 : 2;
-      setRange('slice-pos', bmin[idx], bmax[idx], (bmin[idx]+bmax[idx])/2, 0.1);
+      const ax     = sv('axis');
+      const idx    = ax === 'x' ? 0 : ax === 'y' ? 1 : 2;
+      const defPos = ax === 'z' ? zMeas : (bmin[idx] + bmax[idx]) / 2;
+      setRange('slice-pos', bmin[idx], bmax[idx], defPos, 0.1);
       onChange();
     });
 
