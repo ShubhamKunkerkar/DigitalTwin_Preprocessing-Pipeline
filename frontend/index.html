@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Acoustic PINN Dashboard</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+    <div class="background-animation">
+        <div class="glow-orb orb-1"></div>
+        <div class="glow-orb orb-2"></div>
+        <div class="glow-orb orb-3"></div>
+    </div>
+
+    <div class="dashboard-container">
+        <header class="dashboard-header">
+            <h1>Acoustic Digital Twin</h1>
+            <p>Physics-Informed Neural Network (PINN) Interactive Visualization</p>
+        </header>
+
+        <main class="dashboard-content">
+            <!-- Controls Sidebar -->
+            <aside class="glass-panel controls-panel">
+                <h2>Bell Settings</h2>
+                <div class="control-group">
+                    <label for="bell-x">Position X (px) <span class="val" id="val-x">1211</span></label>
+                    <input type="range" id="bell-x" min="0" max="3014" value="1211">
+                </div>
+
+                <div class="control-group">
+                    <label for="bell-y">Position Y (px) <span class="val" id="val-y">630</span></label>
+                    <input type="range" id="bell-y" min="0" max="1451" value="630">
+                </div>
+
+                <div class="control-group">
+                    <label for="source-db">Source Loudness (dB) <span class="val" id="val-db">90</span></label>
+                    <input type="range" id="source-db" min="60" max="120" value="90" step="0.5">
+                </div>
+
+                <div class="control-group">
+                    <label for="min-freq">Min Frequency (Hz) <span class="val" id="val-min-freq">100</span></label>
+                    <input type="range" id="min-freq" min="100" max="16000" value="100" step="10">
+                </div>
+
+                <div class="control-group">
+                    <label for="max-freq">Max Frequency (Hz) <span class="val" id="val-max-freq">16000</span></label>
+                    <input type="range" id="max-freq" min="100" max="16000" value="16000" step="10">
+                </div>
+            </aside>
+
+            <!-- Visualization Main Area -->
+            <section class="glass-panel visualization-panel">
+                <div class="image-wrapper">
+                    <div id="loading-overlay" class="loading-overlay hidden">
+                        <div class="spinner"></div>
+                        <p>Simulating Acoustics...</p>
+                    </div>
+                    <img id="heatmap-img" src="" alt="SPL Heatmap will appear here" class="hidden">
+                    <div id="placeholder" class="placeholder-text">
+                        Adjust parameters and click Generate to see the acoustic field.
+                    </div>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <script src="app.js"></script>
+</body>
+
+</html>

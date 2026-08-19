@@ -1,0 +1,4 @@
+bell_ring_number,start_measurement_timestamp_utc_ms,end_measurement_timestamp_utc_ms,duration_ms,peak_leq_mean_db,peak_measurement_timestamp_utc_ms
+1,1784272799935,1784272802968,3033,103.52,1784272800937
+2,1784273099939,1784273102947,3008,100.74,1784273100963
+3,1784273404969,1784273406966,1997,102.51,1784273405933
