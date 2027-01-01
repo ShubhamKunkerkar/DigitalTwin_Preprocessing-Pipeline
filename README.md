@@ -72,7 +72,7 @@ Training uses the loudness of ring 1 at its peak, in each frequency band, as the
 
 The equation used in open space is:
 
-$$\nabla^2 u - \alpha\,u = 0$$
+$$\nabla^2 u - \alpha u = 0$$
 
 where `u` is the sound level, scaled to between 0 and 1.
 
