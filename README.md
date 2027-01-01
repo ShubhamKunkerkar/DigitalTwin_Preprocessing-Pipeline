@@ -30,7 +30,7 @@ flowchart LR
 
 The model solves a steady-state diffusion-absorption equation for acoustic energy `w`. It has the same form as heat conduction with losses:
 
-$$-D\,\nabla^2 w + \alpha(f)\,w = \text{source}$$
+$$-D \nabla^2 w + \alpha(f) w = \text{source}$$
 
 | Term | Meaning | Value in the code |
 |---|---|---|
