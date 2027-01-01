@@ -166,9 +166,3 @@ Points inside solid parts of the building are returned as `null`.
 - Update `eval.py` for the current network and test it on a room left out of training.
 - Add the lift recording to the training data.
 - Record at several points in each room, with a known sound source.
-
-## Credits
-
-Developed by [Shubham Kunkerkar](https://github.com/ShubhamKunkerkar) in collaboration with IIT Bombay.
-
-Thesilentprogramer wrote the first version of the training code and moved it to PhysicsNeMo. Shubham Indulkar merged the early pull requests.
