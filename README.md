@@ -169,6 +169,6 @@ Points inside solid parts of the building are returned as `null`.
 
 ## Credits
 
-Developed by [Shubham Kunkerkar](https://github.com/ShubhamKunkerkar) with Prof. Sumit Sen, IIT Bombay.
+Developed by [Shubham Kunkerkar](https://github.com/ShubhamKunkerkar) in collaboration with IIT Bombay.
 
 Thesilentprogramer wrote the first version of the training code and moved it to PhysicsNeMo. Shubham Indulkar merged the early pull requests.
